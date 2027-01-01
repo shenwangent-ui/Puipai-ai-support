@@ -2,7 +2,15 @@ import fs from "fs";
 import path from "path";
 import { Readable } from "stream";
 import { pipeline } from "stream/promises";
-import * as ort from "onnxruntime-node";
+import type * as OrtModule from "onnxruntime-node";
+
+let ortPromise: Promise<typeof OrtModule> | null = null;
+function loadOrt(): Promise<typeof OrtModule> {
+  if (!ortPromise) {
+    ortPromise = import("onnxruntime-node");
+  }
+  return ortPromise;
+}
 
 const MODEL_ONNX_URL =
   "https://huggingface.co/tranhuyluyen/piper-voices-thai/resolve/main/th_TH-mms_female-medium.onnx";
@@ -294,9 +302,9 @@ async function downloadFileStreamed(
   throw lastErr instanceof Error ? lastErr : new Error("ดาวน์โหลดโมเดลเสียงไม่สำเร็จ");
 }
 
-let cachedSession: ort.InferenceSession | null = null;
+let cachedSession: OrtModule.InferenceSession | null = null;
 let cachedConfig: PiperConfig | null = null;
-let loadPromise: Promise<{ session: ort.InferenceSession; config: PiperConfig }> | null = null;
+let loadPromise: Promise<{ session: OrtModule.InferenceSession; config: PiperConfig }> | null = null;
 let lastLoadError: string | null = null;
 let lastResolvedModelDir: string | null = null;
 let inferQueue: Promise<unknown> = Promise.resolve();
@@ -324,7 +332,7 @@ export function getLocalTtsStatus(dataDir?: string): {
 
 async function ensureSession(
   dataDir: string
-): Promise<{ session: ort.InferenceSession; config: PiperConfig }> {
+): Promise<{ session: OrtModule.InferenceSession; config: PiperConfig }> {
   if (cachedSession && cachedConfig) {
     return { session: cachedSession, config: cachedConfig };
   }
@@ -340,6 +348,7 @@ async function ensureSession(
     await downloadFileStreamed(MODEL_JSON_URL, jsonPath, 500);
     await downloadFileStreamed(MODEL_ONNX_URL, onnxPath, 50_000_000);
 
+    const ort = await loadOrt();
     const config = JSON.parse(fs.readFileSync(jsonPath, "utf-8")) as PiperConfig;
     const session = await ort.InferenceSession.create(onnxPath, {
       executionProviders: ["cpu"],
@@ -405,6 +414,7 @@ function trimEdgeSilence(samples: Float32Array, threshold = 0.004): Float32Array
 
 export async function synthesizeLocalThaiTts(rawText: string, dataDir: string): Promise<Buffer> {
   const task = inferQueue.then(async () => {
+    const ort = await loadOrt();
     const { session, config } = await ensureSession(dataDir);
     const phonemeIdMap = config.phoneme_id_map || {};
     const baseSampleRate = config.audio?.sample_rate || 22050;
@@ -434,7 +444,7 @@ export async function synthesizeLocalThaiTts(rawText: string, dataDir: string): 
         [3]
       );
 
-      let outTensor: ort.Tensor | undefined;
+      let outTensor: OrtModule.Tensor | undefined;
       try {
         const outputs = await session.run({
           input: inputTensor,
