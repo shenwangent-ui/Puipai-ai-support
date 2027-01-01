@@ -396,7 +396,7 @@ function cleanTextForSpeech(raw: string): string {
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, 750);
+    .slice(0, 360);
 }
 
 function normalizeMimeType(mime: string | undefined): string {

@@ -182,6 +182,62 @@ function stripForLocalSpeech(raw: string): string {
     .slice(0, 600);
 }
 
+const THAI_COMBINING_RE = /[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]/;
+
+function splitSpeechPhrases(raw: string, maxChars = 48): string[] {
+  const cleaned = raw
+    .replace(/```([a-zA-Z0-9_-]*)\n[\s\S]*?```/g, (_m, lang: string) =>
+      lang && lang.toLowerCase().includes("html")
+        ? " ปุยฝ้ายสร้างโค้ดและหน้าเว็บตัวอย่างไว้ให้ในกล่องด้านล่างแล้วนะ ลองกดรันดูได้เลยจ้า "
+        : " ปุยฝ้ายแนบโค้ดไว้ให้ในกล่องด้านล่างแล้วนะคะ "
+    )
+    .replace(/[*_~`#>]+/g, "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 360);
+
+  if (!cleaned) return [];
+  if (cleaned.length <= maxChars) return [cleaned];
+
+  const words = cleaned.split(" ").filter(Boolean);
+  const phrases: string[] = [];
+  let current = "";
+
+  const pushPiece = (piece: string) => {
+    let start = 0;
+    while (start < piece.length) {
+      let end = Math.min(start + maxChars, piece.length);
+      if (end < piece.length) {
+        while (end < piece.length && end < start + maxChars + 6 && THAI_COMBINING_RE.test(piece[end])) {
+          end += 1;
+        }
+      }
+      phrases.push(piece.slice(start, end));
+      start = end;
+    }
+  };
+
+  for (const w of words) {
+    if (w.length > maxChars) {
+      if (current) {
+        phrases.push(current);
+        current = "";
+      }
+      pushPiece(w);
+    } else if (!current) {
+      current = w;
+    } else if (current.length + 1 + w.length <= maxChars) {
+      current += " " + w;
+    } else {
+      phrases.push(current);
+      current = w;
+    }
+  }
+  if (current) phrases.push(current);
+  return phrases.slice(0, 8);
+}
+
 function friendlyFetchError(err: unknown, fallback: string): string {
   const msg = err instanceof Error ? err.message : "";
   if (
@@ -279,6 +335,7 @@ export default function App() {
   const [syncNote, setSyncNote] = useState<string | null>(null);
 
   const audioPlayerRef = useRef<HTMLAudioElement | null>(null);
+  const playbackSessionRef = useRef(0);
   const activeObjectUrlRef = useRef<string | null>(null);
   // Dual cache: in-memory object URLs + IndexedDB persisted blobs + in-flight dedupe map
   const audioCacheRef = useRef<Map<string, string>>(new Map());
@@ -405,7 +462,10 @@ export default function App() {
   );
 
   const stopAudio = useCallback(() => {
+    playbackSessionRef.current += 1;
     if (audioPlayerRef.current) {
+      audioPlayerRef.current.onended = null;
+      audioPlayerRef.current.onerror = null;
       audioPlayerRef.current.pause();
       audioPlayerRef.current.currentTime = 0;
       audioPlayerRef.current = null;
@@ -494,6 +554,90 @@ export default function App() {
     speakLocalText(fallbackSpeech.text, fallbackSpeech.messageId, true);
   }, [fallbackSpeech, speakLocalText]);
 
+  const fetchTtsPhraseUrl = useCallback(
+    async (phraseText: string, countUsage: boolean): Promise<string> => {
+      const cacheKey = await makeAudioCacheKey(phraseText);
+
+      const memUrl = audioCacheRef.current.get(cacheKey);
+      if (memUrl) return memUrl;
+
+      const savedBlob = await getCachedAudioBlob(cacheKey);
+      if (savedBlob) {
+        const objectUrl = URL.createObjectURL(savedBlob);
+        audioCacheRef.current.set(cacheKey, objectUrl);
+        return objectUrl;
+      }
+
+      let pending = inFlightTtsRef.current.get(cacheKey);
+      if (!pending) {
+        pending = (async () => {
+          let lastErr: Error | null = null;
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            const controller = new AbortController();
+            const timer = window.setTimeout(() => controller.abort(), 32_000);
+            try {
+              const res = await fetch("/api/tts?format=binary", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ text: phraseText, format: "binary" }),
+                signal: controller.signal,
+              });
+              if (!res.ok) {
+                const errData = (await res.json().catch(() => ({}))) as {
+                  error?: string;
+                  code?: string;
+                };
+                const retryable = res.status === 502 || res.status === 503 || res.status === 504;
+                if (retryable && attempt === 0) {
+                  await new Promise((r) => window.setTimeout(r, 1200));
+                  continue;
+                }
+                const fallbackMsg = retryable
+                  ? `เซิร์ฟเวอร์กำลังเตรียมระบบเสียง (HTTP ${res.status}) ลองกดฟังอีกครั้งนะคะ`
+                  : `สร้างเสียงพูดไม่สำเร็จ (HTTP ${res.status}) ลองกดใหม่อีกครั้งน้า`;
+                const err = new Error(errData.error || fallbackMsg) as Error & { code?: string };
+                err.code = errData.code || "tts_error";
+                throw err;
+              }
+              const blob = await res.blob();
+              await setCachedAudioBlob(cacheKey, blob);
+              const objectUrl = URL.createObjectURL(blob);
+              audioCacheRef.current.set(cacheKey, objectUrl);
+              if (countUsage) bumpUsage("voiceCount");
+              return objectUrl;
+            } catch (err) {
+              if (err instanceof DOMException && err.name === "AbortError") {
+                const timeoutErr = new Error(
+                  "สร้างเสียงพูดใช้เวลานานเกินกำหนด ลองกดฟังใหม่อีกครั้งนะคะ"
+                ) as Error & { code?: string };
+                timeoutErr.code = "tts_error";
+                lastErr = timeoutErr;
+              } else {
+                lastErr = err as Error;
+              }
+              if (attempt === 0 && !(err as { code?: string })?.code) {
+                await new Promise((r) => window.setTimeout(r, 900));
+                continue;
+              }
+              throw lastErr;
+            } finally {
+              window.clearTimeout(timer);
+            }
+          }
+          throw lastErr || new Error("สร้างเสียงพูดไม่สำเร็จ ลองกดใหม่อีกครั้งน้า");
+        })();
+        inFlightTtsRef.current.set(cacheKey, pending);
+      }
+
+      try {
+        return await pending;
+      } finally {
+        inFlightTtsRef.current.delete(cacheKey);
+      }
+    },
+    [bumpUsage]
+  );
+
   const fetchAndPlayTts = useCallback(
     async (text: string, messageId: string, saveForVoiceReplay = false) => {
       setFallbackSpeech(null);
@@ -502,75 +646,84 @@ export default function App() {
       if (prefsRef.current.preferLocalVoice) {
         const started = speakLocalText(text, messageId, true);
         if (!started) {
-          setErrorMessage("เบราว์เซอร์นี้ไม่รองรับเสียงอ่านในเครื่อง ลองสลับกลับไปใช้เสียง Zephyr นะคะ");
+          setErrorMessage("เบราว์เซอร์นี้ไม่รองรับเสียงอ่านในเครื่อง ลองสลับกลับไปใช้เสียงปุยฝ้ายนะคะ");
         }
         return;
       }
 
-      const cacheKey = await makeAudioCacheKey(text);
+      const phrases = splitSpeechPhrases(text, 48);
+      if (phrases.length === 0) return;
 
-      // 1. Instant in-memory hit (zero network, zero regeneration)
-      const memUrl = audioCacheRef.current.get(cacheKey);
-      if (memUrl) {
-        markCachedId(messageId);
-        if (saveForVoiceReplay) setLastVoiceAudioUrl(memUrl);
-        playObjectUrl(memUrl, messageId);
-        return;
-      }
-
-      // 2. Persistent IndexedDB hit across page refreshes & thread switches
-      const savedBlob = await getCachedAudioBlob(cacheKey);
-      if (savedBlob) {
-        const objectUrl = URL.createObjectURL(savedBlob);
-        audioCacheRef.current.set(cacheKey, objectUrl);
-        markCachedId(messageId);
-        if (saveForVoiceReplay) {
-          setLastVoiceAudioUrl(objectUrl);
-          activeObjectUrlRef.current = objectUrl;
-        }
-        playObjectUrl(objectUrl, messageId);
-        return;
-      }
-
-      // 3. Deduplicate concurrent calls so double-clicks never burn extra quota
+      stopAudio();
+      const sessionId = playbackSessionRef.current;
       setLoadingAudioMessageId(messageId);
-      try {
-        let pending = inFlightTtsRef.current.get(cacheKey);
-        if (!pending) {
-          pending = (async () => {
-            const res = await fetch("/api/tts?format=binary", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ text, format: "binary" }),
-            });
-            if (!res.ok) {
-              const errData = (await res.json().catch(() => ({}))) as {
-                error?: string;
-                code?: string;
-              };
-              const err = new Error(
-                errData.error || "สร้างเสียงพูดไม่สำเร็จ ลองกดใหม่อีกครั้งน้า"
-              ) as Error & { code?: string };
-              err.code = errData.code;
-              throw err;
-            }
-            const blob = await res.blob();
-            await setCachedAudioBlob(cacheKey, blob);
-            const objectUrl = URL.createObjectURL(blob);
-            audioCacheRef.current.set(cacheKey, objectUrl);
-            bumpUsage("voiceCount");
-            return objectUrl;
-          })();
-          inFlightTtsRef.current.set(cacheKey, pending);
-        }
 
-        const objectUrl = await pending;
+      try {
+        const firstUrl = await fetchTtsPhraseUrl(phrases[0], true);
+        if (playbackSessionRef.current !== sessionId) return;
+
         markCachedId(messageId);
         if (saveForVoiceReplay) {
-          setLastVoiceAudioUrl(objectUrl);
-          activeObjectUrlRef.current = objectUrl;
+          setLastVoiceAudioUrl(firstUrl);
+          activeObjectUrlRef.current = firstUrl;
         }
-        playObjectUrl(objectUrl, messageId);
+
+        const audio = new Audio(firstUrl);
+        audioPlayerRef.current = audio;
+        setSpeakingMessageId(messageId);
+        setLoadingAudioMessageId(null);
+
+        let phraseIndex = 0;
+        let nextPromise: Promise<string> | null =
+          phrases.length > 1 ? fetchTtsPhraseUrl(phrases[1], false) : null;
+
+        const playNextOrFinish = async () => {
+          if (playbackSessionRef.current !== sessionId) return;
+          phraseIndex += 1;
+          if (phraseIndex >= phrases.length) {
+            setSpeakingMessageId((prev) => (prev === messageId ? null : prev));
+            if (audioPlayerRef.current === audio) {
+              audioPlayerRef.current = null;
+            }
+            return;
+          }
+
+          try {
+            const url = nextPromise
+              ? await nextPromise
+              : await fetchTtsPhraseUrl(phrases[phraseIndex], false);
+            if (playbackSessionRef.current !== sessionId) return;
+
+            nextPromise =
+              phraseIndex + 1 < phrases.length
+                ? fetchTtsPhraseUrl(phrases[phraseIndex + 1], false)
+                : null;
+
+            // Reuse the exact same HTMLAudioElement so iOS Safari allows seamless continuation.
+            audio.src = url;
+            await audio.play();
+          } catch {
+            if (playbackSessionRef.current === sessionId) {
+              setSpeakingMessageId((prev) => (prev === messageId ? null : prev));
+              if (audioPlayerRef.current === audio) {
+                audioPlayerRef.current = null;
+              }
+            }
+          }
+        };
+
+        audio.onended = () => {
+          void playNextOrFinish();
+        };
+        audio.onerror = () => {
+          void playNextOrFinish();
+        };
+
+        audio.play().catch(() => {
+          if (playbackSessionRef.current === sessionId) {
+            setSpeakingMessageId(null);
+          }
+        });
       } catch (err) {
         const code = (err as { code?: string })?.code;
         if (
@@ -580,13 +733,14 @@ export default function App() {
         ) {
           setFallbackSpeech({ messageId, text });
         }
-        setErrorMessage(friendlyFetchError(err, "เล่นเสียงปุยฝ้ายไม่สำเร็จ ลองเช็กการเชื่อมต่อเซิร์ฟเวอร์เสียงอีกครั้งนะคะ"));
+        setErrorMessage(
+          friendlyFetchError(err, "เล่นเสียงปุยฝ้ายไม่สำเร็จ ลองเช็กการเชื่อมต่อเซิร์ฟเวอร์เสียงอีกครั้งนะคะ")
+        );
       } finally {
-        inFlightTtsRef.current.delete(cacheKey);
-        setLoadingAudioMessageId(null);
+        setLoadingAudioMessageId((prev) => (prev === messageId ? null : prev));
       }
     },
-    [bumpUsage, markCachedId, playObjectUrl, speakLocalText]
+    [fetchTtsPhraseUrl, markCachedId, speakLocalText, stopAudio]
   );
 
   const playMessageAudio = useCallback(
@@ -1133,7 +1287,9 @@ export default function App() {
                 onToggleTalk={handleVoiceModeToggle}
                 onCancelRecording={recorder.cancelRecording}
                 onReplayLast={() => {
-                  if (lastVoiceAudioUrl) {
+                  if (lastVoiceReplyText) {
+                    void fetchAndPlayTts(lastVoiceReplyText, "voice-replay", false);
+                  } else if (lastVoiceAudioUrl) {
                     playObjectUrl(lastVoiceAudioUrl, "voice-replay");
                   }
                 }}

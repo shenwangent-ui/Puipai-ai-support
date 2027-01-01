@@ -290,7 +290,7 @@ export async function synthesizeLocalThaiTts(rawText: string, dataDir: string): 
     const noiseW = config.inference?.noise_w ?? 0.8;
 
     const normalized = normalizeThaiForVits(rawText) || "ปุยฝ้ายพร้อมช่วยแล้วค่ะ";
-    const chunks = chunkThaiText(normalized, 28);
+    const chunks = chunkThaiText(normalized, 45);
     const segments: Float32Array[] = [];
     const gapSamples = Math.round(baseSampleRate * 0.1);
     let totalSamples = 0;
