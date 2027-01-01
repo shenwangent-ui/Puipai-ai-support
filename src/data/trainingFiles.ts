@@ -29,7 +29,7 @@ os.environ["PUIFAI_TTS_ENGINE"] = "auto"  # auto = Neural Bright + Local GPU VIT
 
 # เขียนไฟล์เซิร์ฟเวอร์ serve_puifai_api.py (ตัด Gemini ออก 100%: Qwen 7B + PuiFai Neural Voice + Whisper)
 with open("serve_puifai_api.py", "w", encoding="utf-8") as f:
-    f.write('''import base64, os, re, subprocess, tempfile, wave
+    f.write(r'''import base64, os, re, subprocess, tempfile, wave
 import edge_tts
 import numpy as np
 from fastapi import FastAPI, Header, HTTPException
@@ -327,7 +327,7 @@ for _ in range(180):
 else:
     raise RuntimeError("Server did not start in time")
 
-def register_worker(tunnel_url, retries=5):
+def register_worker(tunnel_url, retries=12):
     app_url = os.environ["PUIFAI_APP_URL"].rstrip("/")
     last_err = None
     for attempt in range(retries):
@@ -346,44 +346,46 @@ def register_worker(tunnel_url, retries=5):
         except Exception as err:
             last_err = err
             if attempt < retries - 1:
-                time.sleep(3)
+                time.sleep(4)
     raise last_err
 
-def start_heartbeat(tunnel_url):
+def start_heartbeat(tunnel_url, tunnel_proc):
     def _loop():
-        while proc.poll() is None:
-            time.sleep(55)
+        while tunnel_proc.poll() is None and api_proc.poll() is None:
+            time.sleep(45)
             try:
-                register_worker(tunnel_url)
+                urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=3).read()
+            except Exception:
+                pass
+            try:
+                register_worker(tunnel_url, retries=2)
             except Exception:
                 pass
     threading.Thread(target=_loop, daemon=True).start()
 
-proc = subprocess.Popen(
-    ["/usr/local/bin/cloudflared", "tunnel", "--url", f"http://127.0.0.1:{PORT}"],
-    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-)
-registered = False
-for line in proc.stdout:
-    m = re.search(r"https://[a-z0-9-]+\\.trycloudflare\\.com", line)
-    if m and not registered:
-        url = m.group(0)
-        registered = True
-        try:
-            res = register_worker(url)
-            start_heartbeat(url)
-            print(f"\\n✅ เชื่อมต่อ Colab เข้า {os.environ['PUIFAI_APP_URL']} อัตโนมัติสำเร็จแล้วค่ะ! ({url})")
-            print("🎉 ไม่ต้องคัดลอกค่า Env ไปวางใน Render อีกต่อไป — เปิดหน้าเว็บคุยกับน้องปุยฝ้ายได้เลย\\n")
-        except Exception as err:
-            print(f"\\n⚠️ เชื่อมต่ออัตโนมัติไม่สำเร็จ ({err}) — ตรวจว่า Render ตั้งค่า PUIFAI_SELF_HOSTED_API_KEY ตรงกับในสคริปต์แล้วหรือยังนะคะ")
-            print("=== ค่าสำรองสำหรับวางใน Render > Environment ===")
-            print(f"PUIFAI_SELF_HOSTED_URL={url}/api/v1/chat")
-            print(f"PUIFAI_SELF_HOSTED_TTS_URL={url}/api/v1/tts")
-            print(f"PUIFAI_SELF_HOSTED_STT_URL={url}/api/v1/stt")
-            print(f"PUIFAI_SELF_HOSTED_API_KEY={os.environ['PUIFAI_SELF_HOSTED_API_KEY']}")
-            print("=================================================\\n")
-    if proc.poll() is not None:
-        break
+while api_proc.poll() is None:
+    proc = subprocess.Popen(
+        ["/usr/local/bin/cloudflared", "tunnel", "--url", f"http://127.0.0.1:{PORT}"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    )
+    registered = False
+    for line in proc.stdout:
+        m = re.search(r"https://[a-z0-9-]+\\.trycloudflare\\.com", line)
+        if m and not registered:
+            url = m.group(0)
+            registered = True
+            start_heartbeat(url, proc)
+            try:
+                res = register_worker(url)
+                print(f"\\n✅ เชื่อมต่อ Colab เข้า {os.environ['PUIFAI_APP_URL']} อัตโนมัติสำเร็จแล้วค่ะ! ({url})")
+                print("🎉 เปิดหน้าเว็บคุยกับน้องปุยฝ้ายได้เลย (เปิดหน้า Colab นี้ทิ้งไว้ระหว่างใช้งานนะคะ)\\n")
+            except Exception as err:
+                print(f"\\n⚠️ เชื่อมต่ออัตโนมัติรอบแรกไม่สำเร็จ ({err}) — ระบบจะลองเชื่อมใหม่อัตโนมัติทุก 45 วิ หรือตรวจ PUIFAI_SELF_HOSTED_API_KEY ใน Render")
+                print(f"ลิงก์สำรอง: {url}\\n")
+        if proc.poll() is not None:
+            break
+    print("Cloudflare tunnel closed — reconnecting automatically in 3s ...")
+    time.sleep(3)
 `;
 
 export const TRAINING_FILES: TrainingScriptFile[] = [
