@@ -30,6 +30,7 @@ interface WorkerRegistration {
   updatedAt: number;
   model?: string;
   ttsGpuModel?: string;
+  mode?: "full" | "tts_only";
 }
 
 function loadWorkerConfig(): WorkerRegistration | null {
@@ -42,6 +43,7 @@ function loadWorkerConfig(): WorkerRegistration | null {
         updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
         model: typeof parsed.model === "string" ? parsed.model : undefined,
         ttsGpuModel: typeof parsed.ttsGpuModel === "string" ? parsed.ttsGpuModel : undefined,
+        mode: parsed.mode === "tts_only" ? "tts_only" : "full",
       };
     }
   } catch {
@@ -295,10 +297,11 @@ function getSelfHostedEndpoints(): {
 } {
   if (activeWorker?.baseUrl) {
     const base = activeWorker.baseUrl;
+    const isTtsOnly = activeWorker.mode === "tts_only";
     return {
-      chatUrl: `${base}/api/v1/chat`,
+      chatUrl: isTtsOnly ? SELF_HOSTED_CHAT_URL : `${base}/api/v1/chat`,
       ttsUrl: `${base}/api/v1/tts`,
-      sttUrl: `${base}/api/v1/stt`,
+      sttUrl: isTtsOnly ? SELF_HOSTED_STT_URL : `${base}/api/v1/stt`,
       source: "auto_registered",
       updatedAt: activeWorker.updatedAt,
     };
@@ -400,7 +403,7 @@ function cleanTextForSpeech(raw: string): string {
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, 360);
+    .slice(0, 450);
 }
 
 function normalizeMimeType(mime: string | undefined): string {
@@ -660,8 +663,8 @@ async function generateReply(
   const cloudCfg = getCloudOpenSourceConfig();
   const hasBackup = Boolean(cloudCfg || process.env.GEMINI_API_KEY);
 
-  // 1) Try active auto-registered worker (Colab). Clear it automatically if tunnel went offline.
-  if (activeWorker?.baseUrl) {
+  // 1) Try active auto-registered full worker (Colab). Skip if tts_only voice worker.
+  if (activeWorker?.baseUrl && activeWorker.mode !== "tts_only") {
     try {
       return await callSelfHostedChat(`${activeWorker.baseUrl}/api/v1/chat`, message, safeTurns, tone);
     } catch (err) {
@@ -747,7 +750,7 @@ async function callSelfHostedTts(ttsUrl: string, cleaned: string): Promise<Buffe
       headers,
       body: JSON.stringify({ text: cleaned, voice: FIXED_VOICE, language: "th-TH" }),
     },
-    18_000
+    45_000
   );
   if (!resp.ok) {
     const err = new Error(`เซิร์ฟเวอร์เสียงพูดตอบกลับไม่สำเร็จ (HTTP ${resp.status})`) as Error & {
@@ -765,118 +768,25 @@ async function callSelfHostedTts(ttsUrl: string, cleaned: string): Promise<Buffe
   return Buffer.from(await resp.arrayBuffer());
 }
 
-async function synthesizeBuiltInNeuralTts(cleaned: string): Promise<Buffer> {
-  return await synthesizeLocalThaiTts(cleaned, DATA_DIR);
+function hasAvailableGeminiTts(): boolean {
+  if (!process.env.GEMINI_API_KEY) return false;
+  return TTS_MODELS.some((m) => Date.now() >= (ttsModelCooldowns.get(m) ?? 0));
 }
 
-const inFlightTtsSynthesis = new Map<
-  string,
-  Promise<{ buffer: Buffer; mimeType: "audio/wav" | "audio/mpeg" }>
->();
-
-function pruneTtsCacheIfNeeded(): void {
-  try {
-    const entries = fs
-      .readdirSync(TTS_CACHE_DIR)
-      .filter((n) => n.endsWith(".audio"))
-      .map((n) => {
-        const full = path.join(TTS_CACHE_DIR, n);
-        return { full, mtime: fs.statSync(full).mtimeMs };
-      });
-    if (entries.length <= 120) return;
-    entries.sort((a, b) => a.mtime - b.mtime);
-    const toRemove = entries.length - 90;
-    for (let i = 0; i < toRemove; i += 1) {
-      fs.unlinkSync(entries[i].full);
-    }
-  } catch {
-    // Non-fatal cache prune failure
-  }
+function getEffectiveTtsBackend(): "self_hosted" | "gemini_zephyr" | "builtin_neural" {
+  const endpoints = getSelfHostedEndpoints();
+  if (endpoints.ttsUrl) return "self_hosted";
+  if (hasAvailableGeminiTts()) return "gemini_zephyr";
+  return "builtin_neural";
 }
 
-async function synthesizeSpeechBuffer(
-  text: string
-): Promise<{ buffer: Buffer; cached: boolean; mimeType: "audio/wav" | "audio/mpeg" }> {
-  const cleaned = cleanTextForSpeech(text);
-  if (!cleaned) {
-    throw new Error("ไม่มีข้อความสำหรับสร้างเสียงพูด");
-  }
-
-  // Serve from persistent SHA-256 audio disk cache first (instant replay, zero quota burn).
-  const cacheKey = sha256Hex(`puifai-v4:${cleaned}`);
-  const cachePath = path.join(TTS_CACHE_DIR, `${cacheKey}.audio`);
-  if (fs.existsSync(cachePath)) {
-    const buf = fs.readFileSync(cachePath);
-    return { buffer: buf, cached: true, mimeType: detectAudioMimeType(buf) };
-  }
-
-  const existingInFlight = inFlightTtsSynthesis.get(cacheKey);
-  if (existingInFlight) {
-    const result = await existingInFlight;
-    return { buffer: result.buffer, cached: false, mimeType: result.mimeType };
-  }
-
-  const saveCache = (buffer: Buffer) => {
-    try {
-      fs.writeFileSync(cachePath, buffer);
-      pruneTtsCacheIfNeeded();
-    } catch {
-      // Non-fatal cache write failure
-    }
-  };
-
-  const pending = (async (): Promise<{ buffer: Buffer; mimeType: "audio/wav" | "audio/mpeg" }> => {
-
-  // 1) Try active Colab worker first; automatically clear and fail over if tunnel went offline.
-  if (activeWorker?.baseUrl) {
-    try {
-      const buffer = await callSelfHostedTts(`${activeWorker.baseUrl}/api/v1/tts`, cleaned);
-      saveCache(buffer);
-      return { buffer, mimeType: detectAudioMimeType(buffer) };
-    } catch (err) {
-      if (isWorkerDeadError(err)) {
-        console.warn("Active Colab TTS worker unreachable; clearing registration and failing over.");
-        clearActiveWorker();
-      } else {
-        throw err;
-      }
-    }
-  }
-
-  // 2) Try static self-hosted TTS (e.g. permanent HF Space VITS/Neural). Fail over cleanly if unreachable.
-  const staticEndpoints = getStaticSelfHostedEndpoints();
-  if (staticEndpoints.ttsUrl) {
-    try {
-      const buffer = await callSelfHostedTts(staticEndpoints.ttsUrl, cleaned);
-      saveCache(buffer);
-      return { buffer, mimeType: detectAudioMimeType(buffer) };
-    } catch (err) {
-      if (!isWorkerDeadError(err)) {
-        throw err;
-      }
-      console.warn("Static self-hosted TTS unreachable; failing over to built-in 24/7 Neural voice.");
-    }
-  }
-
-  // 3) 24/7 Built-in Bright Thai Neural Voice directly on Render (zero Colab, zero phone, zero Gemini).
-  try {
-    const buffer = await synthesizeBuiltInNeuralTts(cleaned);
-    saveCache(buffer);
-    return { buffer, mimeType: detectAudioMimeType(buffer) };
-  } catch (builtinErr) {
-    if (!process.env.GEMINI_API_KEY) {
-      throw builtinErr;
-    }
-    console.warn("Built-in Neural TTS failed; trying Gemini fallback.", builtinErr);
-  }
-
-  // 4) Last-resort Gemini TTS fallback only when GEMINI_API_KEY is explicitly configured.
+async function synthesizeGeminiZephyrTts(cleaned: string): Promise<Buffer> {
   const availableModels = TTS_MODELS.filter(
     (m) => Date.now() >= (ttsModelCooldowns.get(m) ?? 0)
   );
   if (availableModels.length === 0) {
     const err = new Error(
-      "โควตาสร้างเสียงรายวันเต็มชั่วคราว กรุณาลองใหม่อีกครั้งนะคะ"
+      "โควตาสร้างเสียง Zephyr รายวันเต็มชั่วคราว กรุณาลองใหม่อีกครั้งนะคะ"
     ) as Error & { status?: number };
     err.status = 429;
     throw err;
@@ -940,17 +850,149 @@ async function synthesizeSpeechBuffer(
   const audio = interaction?.output_audio;
   if (!audio?.data) {
     if (lastErr) throw lastErr;
-    throw new Error("ไม่สามารถสร้างเสียงพูดได้ในขณะนี้");
+    throw new Error("ไม่สามารถสร้างเสียงพูด Zephyr ได้ในขณะนี้");
   }
-  const buffer = Buffer.from(audio.data, "base64");
-  saveCache(buffer);
-  return { buffer, mimeType: detectAudioMimeType(buffer) };
+  return Buffer.from(audio.data, "base64");
+}
+
+async function synthesizeBuiltInNeuralTts(cleaned: string): Promise<Buffer> {
+  return await synthesizeLocalThaiTts(cleaned, DATA_DIR);
+}
+
+type TtsEngineId = "self_hosted" | "gemini_zephyr" | "builtin_neural";
+
+const inFlightTtsSynthesis = new Map<
+  string,
+  Promise<{ buffer: Buffer; mimeType: "audio/wav" | "audio/mpeg"; engine: TtsEngineId }>
+>();
+
+function pruneTtsCacheIfNeeded(): void {
+  try {
+    const entries = fs
+      .readdirSync(TTS_CACHE_DIR)
+      .filter((n) => n.endsWith(".audio"))
+      .map((n) => {
+        const full = path.join(TTS_CACHE_DIR, n);
+        return { full, mtime: fs.statSync(full).mtimeMs };
+      });
+    if (entries.length <= 120) return;
+    entries.sort((a, b) => a.mtime - b.mtime);
+    const toRemove = entries.length - 90;
+    for (let i = 0; i < toRemove; i += 1) {
+      fs.unlinkSync(entries[i].full);
+    }
+  } catch {
+    // Non-fatal cache prune failure
+  }
+}
+
+async function synthesizeSpeechBuffer(
+  text: string
+): Promise<{
+  buffer: Buffer;
+  cached: boolean;
+  mimeType: "audio/wav" | "audio/mpeg";
+  engine: TtsEngineId;
+}> {
+  const cleaned = cleanTextForSpeech(text);
+  if (!cleaned) {
+    throw new Error("ไม่มีข้อความสำหรับสร้างเสียงพูด");
+  }
+
+  // Serve from persistent SHA-256 audio disk cache first (instant replay, zero quota burn).
+  // Separate cache namespace so smooth Zephyr clips never collide with older fallback clips.
+  const preferredEngine = getEffectiveTtsBackend();
+  const cacheKey = sha256Hex(`puifai-zephyr-v5:${preferredEngine}:${cleaned}`);
+  const cachePath = path.join(TTS_CACHE_DIR, `${cacheKey}.audio`);
+  if (fs.existsSync(cachePath)) {
+    const buf = fs.readFileSync(cachePath);
+    return { buffer: buf, cached: true, mimeType: detectAudioMimeType(buf), engine: preferredEngine };
+  }
+
+  const existingInFlight = inFlightTtsSynthesis.get(cacheKey);
+  if (existingInFlight) {
+    const result = await existingInFlight;
+    return {
+      buffer: result.buffer,
+      cached: false,
+      mimeType: result.mimeType,
+      engine: result.engine,
+    };
+  }
+
+  const saveCache = (buffer: Buffer) => {
+    try {
+      fs.writeFileSync(cachePath, buffer);
+      pruneTtsCacheIfNeeded();
+    } catch {
+      // Non-fatal cache write failure
+    }
+  };
+
+  const pending = (async (): Promise<{
+    buffer: Buffer;
+    mimeType: "audio/wav" | "audio/mpeg";
+    engine: TtsEngineId;
+  }> => {
+    // 1) Try active Colab worker first; automatically clear and fail over if tunnel went offline.
+    if (activeWorker?.baseUrl) {
+      try {
+        const buffer = await callSelfHostedTts(`${activeWorker.baseUrl}/api/v1/tts`, cleaned);
+        saveCache(buffer);
+        return { buffer, mimeType: detectAudioMimeType(buffer), engine: "self_hosted" };
+      } catch (err) {
+        if (isWorkerDeadError(err)) {
+          console.warn("Active Colab TTS worker unreachable; clearing registration and failing over.");
+          clearActiveWorker();
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    // 2) Try static self-hosted TTS URL (e.g. permanent HF Space VITS/Neural). Fail over cleanly if unreachable.
+    const staticEndpoints = getStaticSelfHostedEndpoints();
+    if (staticEndpoints.ttsUrl) {
+      try {
+        const buffer = await callSelfHostedTts(staticEndpoints.ttsUrl, cleaned);
+        saveCache(buffer);
+        return { buffer, mimeType: detectAudioMimeType(buffer), engine: "self_hosted" };
+      } catch (err) {
+        if (!isWorkerDeadError(err)) {
+          throw err;
+        }
+        console.warn("Static self-hosted TTS unreachable; failing over to Zephyr/built-in TTS.");
+      }
+    }
+
+    // 3) Preferred natural cute Thai voice: Gemini Zephyr TTS (smooth single-pass audio).
+    if (hasAvailableGeminiTts()) {
+      try {
+        const buffer = await synthesizeGeminiZephyrTts(cleaned);
+        saveCache(buffer);
+        return { buffer, mimeType: detectAudioMimeType(buffer), engine: "gemini_zephyr" };
+      } catch (zephyrErr) {
+        console.warn(
+          "Gemini Zephyr TTS failed; falling back to built-in local Thai voice:",
+          zephyrErr instanceof Error ? zephyrErr.message : zephyrErr
+        );
+      }
+    }
+
+    // 4) Fallback: Built-in local Thai ONNX TTS when GEMINI_API_KEY is absent or quota exhausted.
+    const buffer = await synthesizeBuiltInNeuralTts(cleaned);
+    return { buffer, mimeType: detectAudioMimeType(buffer), engine: "builtin_neural" };
   })();
 
   inFlightTtsSynthesis.set(cacheKey, pending);
   try {
     const result = await pending;
-    return { buffer: result.buffer, cached: false, mimeType: result.mimeType };
+    return {
+      buffer: result.buffer,
+      cached: false,
+      mimeType: result.mimeType,
+      engine: result.engine,
+    };
   } finally {
     inFlightTtsSynthesis.delete(cacheKey);
   }
@@ -1040,8 +1082,8 @@ async function transcribeAudio(audioBase64: string, mimeType: string): Promise<s
   const cloudCfg = getCloudOpenSourceConfig();
   const hasBackup = Boolean((cloudCfg && cloudCfg.sttUrl) || process.env.GEMINI_API_KEY);
 
-  // 1) Try active auto-registered Colab worker; clear and fail over automatically if dead.
-  if (activeWorker?.baseUrl) {
+  // 1) Try active auto-registered full worker; skip if tts_only voice worker.
+  if (activeWorker?.baseUrl && activeWorker.mode !== "tts_only") {
     try {
       return await callSelfHostedStt(`${activeWorker.baseUrl}/api/v1/stt`, audioBase64, mimeType);
     } catch (err) {
@@ -1310,7 +1352,8 @@ app.get("/api/health", (_req, res) => {
       : cloudCfg
         ? "cloud_opensource"
         : "cloud_fallback",
-    ttsBackend: endpoints.ttsUrl ? "self_hosted" : "builtin_neural",
+    ttsBackend: getEffectiveTtsBackend(),
+    ttsVoice: FIXED_VOICE,
     sttBackend: endpoints.sttUrl
       ? "self_hosted"
       : cloudCfg?.sttUrl
@@ -1367,9 +1410,10 @@ app.post("/api/tts", async (req, res) => {
       return;
     }
 
-    const { buffer: audioBuffer, cached, mimeType } = await synthesizeSpeechBuffer(text);
+    const { buffer: audioBuffer, cached, mimeType, engine } = await synthesizeSpeechBuffer(text);
     const wantsBinary = req.query.format === "binary" || req.body?.format === "binary";
     res.setHeader("X-PuiFai-Audio-Cache", cached ? "HIT" : "MISS");
+    res.setHeader("X-PuiFai-TTS-Engine", engine);
     if (wantsBinary) {
       res.setHeader("Content-Type", mimeType);
       res.setHeader("Cache-Control", "private, max-age=86400");
@@ -1381,6 +1425,7 @@ app.post("/api/tts", async (req, res) => {
       audioBase64: audioBuffer.toString("base64"),
       audioMimeType: mimeType,
       cached,
+      engine,
     });
   } catch (err) {
     const { status, message } = extractApiError(err);
@@ -1426,6 +1471,7 @@ app.post("/api/v1/internal/register-worker", async (req, res) => {
       ok?: boolean;
       model?: string;
       ttsGpuModel?: string;
+      mode?: string;
     };
     if (!healthJson.ok) {
       res.status(422).json({ error: "Worker /health did not return ok: true" });
@@ -1437,6 +1483,7 @@ app.post("/api/v1/internal/register-worker", async (req, res) => {
       updatedAt: Date.now(),
       model: typeof healthJson.model === "string" ? healthJson.model : undefined,
       ttsGpuModel: typeof healthJson.ttsGpuModel === "string" ? healthJson.ttsGpuModel : undefined,
+      mode: healthJson.mode === "tts_only" ? "tts_only" : "full",
     };
     activeWorker = registration;
     saveWorkerConfig(registration);
@@ -1446,6 +1493,7 @@ app.post("/api/v1/internal/register-worker", async (req, res) => {
       updatedAt: registration.updatedAt,
       model: registration.model,
       ttsGpuModel: registration.ttsGpuModel,
+      mode: registration.mode,
     });
   } catch (err) {
     res.status(422).json({
@@ -1471,7 +1519,8 @@ app.get("/api/v1/status", (_req, res) => {
       : cloudCfg
         ? "cloud_opensource"
         : "cloud_fallback",
-    ttsBackend: endpoints.ttsUrl ? "self_hosted" : "builtin_neural",
+    ttsBackend: getEffectiveTtsBackend(),
+    ttsVoice: FIXED_VOICE,
     sttBackend: endpoints.sttUrl
       ? "self_hosted"
       : cloudCfg?.sttUrl
@@ -1814,7 +1863,7 @@ async function start() {
 
   httpServer.listen(PORT, "0.0.0.0", () => {
     console.log(`PuiFai-Cheer server listening on http://localhost:${PORT}`);
-    if (process.env.NODE_ENV === "production" && !SELF_HOSTED_TTS_URL) {
+    if (process.env.NODE_ENV === "production" && !SELF_HOSTED_TTS_URL && !process.env.GEMINI_API_KEY) {
       setTimeout(() => warmupLocalThaiTts(DATA_DIR), 800);
     }
   });

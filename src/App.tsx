@@ -174,12 +174,16 @@ function loadInitialThreads(saveHistory: boolean): ChatThread[] {
 
 function stripForLocalSpeech(raw: string): string {
   return raw
-    .replace(/```[a-zA-Z0-9_-]*\n[\s\S]*?```/g, " ปุยฝ้ายแนบโค้ดไว้ให้ด้านล่างแล้วนะคะ ")
+    .replace(/```([a-zA-Z0-9_-]*)\n[\s\S]*?```/g, (_m, lang: string) =>
+      lang && lang.toLowerCase().includes("html")
+        ? " ปุยฝ้ายสร้างโค้ดและหน้าเว็บตัวอย่างไว้ให้ในกล่องด้านล่างแล้วนะ ลองกดรันดูได้เลยจ้า "
+        : " ปุยฝ้ายแนบโค้ดไว้ให้ในกล่องด้านล่างแล้วนะคะ "
+    )
     .replace(/[*_~`#>]+/g, "")
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, 600);
+    .slice(0, 450);
 }
 
 const THAI_COMBINING_RE = /[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]/;
@@ -362,7 +366,30 @@ export default function App() {
   // Dual cache: in-memory object URLs + IndexedDB persisted blobs + in-flight dedupe map
   const audioCacheRef = useRef<Map<string, string>>(new Map());
   const inFlightTtsRef = useRef<Map<string, Promise<string>>>(new Map());
+  const ttsBackendRef = useRef<"gemini_zephyr" | "self_hosted" | "builtin_neural">("gemini_zephyr");
   const prefsRef = useRef<AppPrefs>(prefs);
+
+  useEffect(() => {
+    let active = true;
+    fetch("/api/health")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { ttsBackend?: string } | null) => {
+        if (!active || !data?.ttsBackend) return;
+        if (
+          data.ttsBackend === "gemini_zephyr" ||
+          data.ttsBackend === "self_hosted" ||
+          data.ttsBackend === "builtin_neural"
+        ) {
+          ttsBackendRef.current = data.ttsBackend;
+        }
+      })
+      .catch(() => {
+        // Keep default smooth mode
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
   const recorder = useAudioRecorder();
 
   useEffect(() => {
@@ -621,6 +648,14 @@ export default function App() {
                 err.code = errData.code || "tts_error";
                 throw err;
               }
+              const engineHeader = res.headers.get("X-PuiFai-TTS-Engine");
+              if (
+                engineHeader === "gemini_zephyr" ||
+                engineHeader === "self_hosted" ||
+                engineHeader === "builtin_neural"
+              ) {
+                ttsBackendRef.current = engineHeader;
+              }
               const blob = await res.blob();
               await setCachedAudioBlob(cacheKey, blob);
               const objectUrl = URL.createObjectURL(blob);
@@ -673,7 +708,10 @@ export default function App() {
         return;
       }
 
-      const phrases = splitSpeechPhrases(text, 26);
+      const useSmoothSingleClip = ttsBackendRef.current !== "builtin_neural";
+      const phrases = useSmoothSingleClip
+        ? [stripForLocalSpeech(text)].filter(Boolean)
+        : splitSpeechPhrases(text, 34);
       if (phrases.length === 0) return;
 
       stopAudio();

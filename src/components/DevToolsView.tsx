@@ -16,7 +16,13 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
-import { COLAB_ONE_CELL_SCRIPT, TRAINING_FILES } from "../data/trainingFiles";
+import {
+  COLAB_F5_TTS_SCRIPT,
+  COLAB_ONE_CELL_SCRIPT,
+  DEFAULT_REF_VOICE_TEXT,
+  MODAL_F5_TTS_SCRIPT,
+  TRAINING_FILES,
+} from "../data/trainingFiles";
 import {
   buildTrainingJsonl,
   deleteTrainingSample,
@@ -71,6 +77,45 @@ export function DevToolsView({
   const [testError, setTestError] = useState<string | null>(null);
   const [copiedCurl, setCopiedCurl] = useState(false);
   const [copiedColab, setCopiedColab] = useState(false);
+  const [copiedF5Colab, setCopiedF5Colab] = useState(false);
+  const [refText, setRefText] = useState(DEFAULT_REF_VOICE_TEXT);
+  const [refAudioUrl, setRefAudioUrl] = useState<string | null>(null);
+  const [refBusy, setRefBusy] = useState(false);
+  const [refError, setRefError] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (refAudioUrl) URL.revokeObjectURL(refAudioUrl);
+    };
+  }, [refAudioUrl]);
+
+  const handleGenerateRefWav = useCallback(async () => {
+    const clean = refText.trim();
+    if (!clean) return;
+    setRefBusy(true);
+    setRefError(null);
+    try {
+      const res = await fetch("/api/tts?format=binary", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: clean, format: "binary" }),
+      });
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errJson.error || `สร้างไฟล์เสียงต้นแบบไม่สำเร็จ (HTTP ${res.status})`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      setRefAudioUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return url;
+      });
+    } catch (err) {
+      setRefError(err instanceof Error ? err.message : "สร้างไฟล์เสียงต้นแบบไม่สำเร็จค่ะ");
+    } finally {
+      setRefBusy(false);
+    }
+  }, [refText]);
 
   const [gatewayStatus, setGatewayStatus] = useState<{
     chatBackend: string;
@@ -297,7 +342,9 @@ export function DevToolsView({
               <p className="text-sm font-medium text-[#1E293B] mt-0.5">
                 {gatewayStatus?.ttsBackend === "self_hosted"
                   ? "เซิร์ฟเวอร์ของตัวเอง"
-                  : "เสียงสังเคราะห์หญิงไทย VITS ในตัว Render (24 ชม.)"}
+                  : gatewayStatus?.ttsBackend === "gemini_zephyr"
+                    ? "เสียงน่ารัก Zephyr (Gemini TTS)"
+                    : "เสียงสังเคราะห์หญิงไทย VITS ในตัว (สำรอง 24 ชม.)"}
               </p>
               <p className="font-mono text-[11px] text-[#94A3B8] mt-0.5">PUIFAI_SELF_HOSTED_TTS_URL</p>
             </div>
@@ -489,6 +536,115 @@ export function DevToolsView({
                 {copiedColab ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                 <span>{copiedColab ? "คัดลอกโค้ด Colab แล้ว" : "คัดลอกโค้ด Colab"}</span>
               </button>
+            </div>
+          </div>
+
+          {/* Zephyr Reference Voice Studio + Modal.com / Colab F5-TTS-TH-V2 */}
+          <div className="pt-4 border-t border-[#E2E8F0] space-y-3">
+            <div className="space-y-1">
+              <h2 className="text-sm font-medium text-[#1E293B]">
+                สังเคราะห์เสียงสไตล์ Zephyr ด้วย Reference Audio (Modal.com 24 ชม. / Colab)
+              </h2>
+              <p className="text-xs text-[#64748B] leading-relaxed">
+                สร้างไฟล์เสียงต้นแบบ <span className="font-mono">puifai_ref.wav</span> จากเสียง Zephyr แล้ว Deploy <span className="font-mono">modal_f5_tts.py</span> บน <strong>Modal.com</strong> (ปิดจอมือถือได้ตลอด 24 ชม. เครดิตฟรี $30/เดือน) หรือทดลองผ่าน Colab T4 ก็ได้ค่ะ
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-[#E2E8F0] bg-[#F8FAFC] p-4 space-y-3">
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-[#334155]">
+                  ข้อความต้นแบบ (<span className="font-mono">ref_text</span> แนะนำความยาวสั้น 5–8 วินาที)
+                </span>
+                <input
+                  type="text"
+                  value={refText}
+                  onChange={(e) => setRefText(e.target.value)}
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-[#CBD5E1] bg-white text-sm text-[#1E293B] focus:outline-none focus:ring-2 focus:ring-[#E15B64]/30"
+                />
+              </label>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={refBusy || !refText.trim()}
+                  onClick={() => void handleGenerateRefWav()}
+                  className="min-h-[36px] px-3.5 rounded-lg bg-[#1E293B] hover:bg-[#0F172A] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {refBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+                  <span>สร้างเสียงต้นแบบ (Zephyr)</span>
+                </button>
+
+                {refAudioUrl && (
+                  <a
+                    href={refAudioUrl}
+                    download="puifai_ref.wav"
+                    className="min-h-[36px] px-3.5 rounded-lg bg-white border border-[#CBD5E1] hover:bg-[#F1F5F9] text-[#1E293B] text-xs font-medium inline-flex items-center gap-1.5"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>ดาวน์โหลด puifai_ref.wav</span>
+                  </a>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const safeRef = refText.trim().replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+                    const modalScript = MODAL_F5_TTS_SCRIPT.replace(
+                      `REF_TEXT = "${DEFAULT_REF_VOICE_TEXT}"`,
+                      `REF_TEXT = "${safeRef || DEFAULT_REF_VOICE_TEXT}"`
+                    );
+                    downloadTextFile("modal_f5_tts.py", modalScript);
+                  }}
+                  className="min-h-[36px] px-3.5 rounded-lg bg-[#E15B64] hover:bg-[#CC4851] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>ดาวน์โหลด modal_f5_tts.py</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targetOrigin =
+                      typeof window !== "undefined" &&
+                      window.location.origin.startsWith("https://") &&
+                      !window.location.hostname.includes("aistudio") &&
+                      !window.location.hostname.endsWith(".run.app")
+                        ? window.location.origin
+                        : "https://puipai-ai-support.onrender.com";
+                    const safeRef = refText.trim().replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+                    const script = COLAB_F5_TTS_SCRIPT
+                      .replace(
+                        'PUIFAI_APP_URL = "https://puipai-ai-support.onrender.com"',
+                        `PUIFAI_APP_URL = "${targetOrigin}"`
+                      )
+                      .replace(
+                        `REF_TEXT = "${DEFAULT_REF_VOICE_TEXT}"`,
+                        `REF_TEXT = "${safeRef || DEFAULT_REF_VOICE_TEXT}"`
+                      );
+                    navigator.clipboard.writeText(script).catch(() => undefined);
+                    setCopiedF5Colab(true);
+                    window.setTimeout(() => setCopiedF5Colab(false), 2200);
+                  }}
+                  className="min-h-[36px] px-3.5 rounded-lg bg-white border border-[#CBD5E1] hover:bg-[#F1F5F9] text-[#334155] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {copiedF5Colab ? <Check className="w-3.5 h-3.5 text-[#15803D]" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedF5Colab ? "คัดลอกโค้ด Colab แล้ว" : "คัดลอกโค้ด Colab"}</span>
+                </button>
+              </div>
+
+              {refError && (
+                <p className="text-xs text-[#B91C1C]">{refError}</p>
+              )}
+
+              {refAudioUrl && (
+                <audio controls src={refAudioUrl} className="w-full h-10" />
+              )}
+
+              <pre className="p-3 rounded-xl bg-[#0F172A] text-[#E2E8F0] text-[11px] font-mono overflow-x-auto leading-relaxed">{`pip install modal && modal setup
+modal volume create puifai-f5-cache
+modal volume put puifai-f5-cache puifai_ref.wav /puifai_ref.wav
+modal secret create puifai-secret PUIFAI_SELF_HOSTED_API_KEY=pf_live_COLAB_SECRET_KEY
+modal deploy modal_f5_tts.py`}</pre>
             </div>
           </div>
 

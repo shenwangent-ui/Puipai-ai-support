@@ -120,7 +120,7 @@ const thaiWordSegmenter =
     ? new Intl.Segmenter("th", { granularity: "word" })
     : null;
 
-function splitLongThaiToken(token: string, maxLen = 24): string[] {
+function splitLongThaiToken(token: string, maxLen = 34): string[] {
   if (token.length <= maxLen) return [token];
   if (thaiWordSegmenter) {
     const pieces: string[] = [];
@@ -165,7 +165,7 @@ function splitLongThaiToken(token: string, maxLen = 24): string[] {
   return parts;
 }
 
-function chunkThaiText(normalized: string, maxChunkChars = 24): string[] {
+function chunkThaiText(normalized: string, maxChunkChars = 34): string[] {
   const words = normalized.split(" ").filter(Boolean).flatMap((w) => splitLongThaiToken(w, maxChunkChars));
   const chunks: string[] = [];
   let current = "";
@@ -413,7 +413,7 @@ export async function synthesizeLocalThaiTts(rawText: string, dataDir: string): 
     const noiseW = config.inference?.noise_w ?? 0.8;
 
     const normalized = normalizeThaiForVits(rawText) || "ปุยฝ้ายพร้อมช่วยแล้วค่ะ";
-    const chunks = chunkThaiText(normalized, 24);
+    const chunks = chunkThaiText(normalized, 34);
     const segments: Float32Array[] = [];
     const gapSamples = Math.round(baseSampleRate * 0.09);
     let totalSamples = 0;

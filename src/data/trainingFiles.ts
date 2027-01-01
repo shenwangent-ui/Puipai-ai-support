@@ -6,6 +6,376 @@ export interface TrainingScriptFile {
 
 const BT = "```";
 
+export const DEFAULT_REF_VOICE_TEXT =
+  "สวัสดีจ้า ปุยฝ้ายดีใจมากเลยที่ได้คุยกับเธอนะ วันนี้มีอะไรให้ช่วยบอกได้เลยค่ะ";
+
+export const MODAL_F5_TTS_SCRIPT = `# === PuiFai F5-TTS-TH-V2 Serverless Voice Server บน Modal.com (ปิดจอมือถือได้ 24 ชม.!) ===
+# ติดตั้งครั้งเดียว (ใช้คอมพิวเตอร์หรือ Google Cloud Shell ฟรี):
+#   pip install modal && modal setup
+#   modal volume create puifai-f5-cache
+#   modal volume put puifai-f5-cache puifai_ref.wav /puifai_ref.wav
+#   modal secret create puifai-secret PUIFAI_SELF_HOSTED_API_KEY=pf_live_COLAB_SECRET_KEY
+#   modal deploy modal_f5_tts.py
+#
+# เสร็จแล้วนำ URL ที่ได้ (https://...modal.run) ไปใส่ใน Render > Environment:
+#   PUIFAI_SELF_HOSTED_TTS_URL=https://...modal.run
+#   PUIFAI_SELF_HOSTED_API_KEY=pf_live_COLAB_SECRET_KEY
+# แล้วปิดหน้าจอ/คอมพิวเตอร์ได้เลย ระบบจะปลุก GPU เฉพาะตอนกดฟังเสียงและพักตัวเองอัตโนมัติค่ะ
+
+import os
+import re
+import subprocess
+import tempfile
+import modal
+
+REF_TEXT = "${DEFAULT_REF_VOICE_TEXT}"
+CACHE_DIR = "/cache"
+REF_SRC = f"{CACHE_DIR}/puifai_ref.wav"
+REF_24K = "/tmp/puifai_ref_24k.wav"
+
+app = modal.App("puifai-f5-tts")
+volume = modal.Volume.from_name("puifai-f5-cache", create_if_missing=True)
+
+image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .apt_install("ffmpeg", "git")
+    .pip_install(
+        "torch==2.4.0",
+        "torchaudio==2.4.0",
+        extra_index_url="https://download.pytorch.org/whl/cu124",
+    )
+    .pip_install("f5-tts-th", "soundfile", "fastapi[standard]")
+    .env({"HF_HOME": f"{CACHE_DIR}/hf"})
+)
+
+THAI_DIGITS = ["ศูนย์", "หนึ่ง", "สอง", "สาม", "สี่", "ห้า", "หก", "เจ็ด", "แปด", "เก้า"]
+TECH_MAP = {
+    "puifai-cheer": "ปุยฝ้าย เชียร์",
+    "puifai": "ปุยฝ้าย",
+    "zephyr": "เซเฟอร์",
+    "python": "ไพธอน",
+    "html": "เอชทีเอ็มแอล",
+    "css": "ซีเอสเอส",
+    "javascript": "จาวาสคริปต์",
+    "typescript": "ไทป์สคริปต์",
+    "react": "รีแอค",
+    "render": "เรนเดอร์",
+    "modal": "โมดัล",
+    "colab": "โคแล็บ",
+    "github": "กิตฮับ",
+    "api": "เอพีไอ",
+    "ai": "เอไอ",
+    "gpu": "จีพียู",
+    "app": "แอป",
+    "ok": "โอเค",
+}
+
+
+def int_to_thai(n: int) -> str:
+    if n == 0:
+        return "ศูนย์"
+    if n < 0:
+        return "ลบ" + int_to_thai(-n)
+    units = ["", "สิบ", "ร้อย", "พัน", "หมื่น", "แสน"]
+    if n >= 1_000_000:
+        return int_to_thai(n // 1_000_000) + "ล้าน" + (int_to_thai(n % 1_000_000) if n % 1_000_000 else "")
+    s = str(n)
+    out = []
+    for i, ch in enumerate(s):
+        d, pos = int(ch), len(s) - i - 1
+        if d == 0:
+            continue
+        if pos == 0 and d == 1 and len(s) > 1:
+            out.append("เอ็ด")
+        elif pos == 1 and d == 2:
+            out.append("ยี่สิบ")
+        elif pos == 1 and d == 1:
+            out.append("สิบ")
+        else:
+            out.append(THAI_DIGITS[d] + units[pos])
+    return "".join(out)
+
+
+def normalize_thai(text: str) -> str:
+    out = text
+    for eng, th in TECH_MAP.items():
+        out = re.sub(rf"\\b{re.escape(eng)}\\b", f" {th} ", out, flags=re.IGNORECASE)
+    out = re.sub(r"\\d+\\.\\d+", lambda m: "จุด".join(int_to_thai(int(p)) for p in m.group(0).split(".")), out)
+    out = re.sub(r"\\d+", lambda m: int_to_thai(int(m.group(0))), out)
+    out = re.sub(r"[^ก-๙\\s]", " ", out)
+    return re.sub(r"\\s+", " ", out).strip()
+
+
+@app.cls(
+    image=image,
+    gpu="T4",
+    volumes={CACHE_DIR: volume},
+    secrets=[modal.Secret.from_name("puifai-secret")],
+    scaledown_window=180,
+    min_containers=0,
+)
+class PuiFaiVoiceApi:
+    @modal.enter()
+    def load_model(self):
+        volume.reload()
+        if not os.path.exists(REF_SRC):
+            raise RuntimeError(
+                "ไม่พบ /cache/puifai_ref.wav — กรุณาอัปโหลดก่อนด้วยคำสั่ง: "
+                "modal volume put puifai-f5-cache puifai_ref.wav /puifai_ref.wav"
+            )
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", REF_SRC,
+                "-ac", "1", "-ar", "24000",
+                "-af", "silenceremove=start_periods=1:start_threshold=-45dB:stop_periods=-1:stop_threshold=-45dB",
+                REF_24K,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        from f5_tts_th.tts import TTS
+
+        self.tts = TTS(model="v2")
+        volume.commit()
+
+    @modal.asgi_app()
+    def web(self):
+        from fastapi import FastAPI, Header, HTTPException
+        from fastapi.responses import Response
+        from pydantic import BaseModel
+        import soundfile as sf
+
+        api = FastAPI(title="PuiFai F5-TTS-TH-V2 (Modal)")
+
+        class TtsBody(BaseModel):
+            text: str
+
+        @api.get("/health")
+        def health():
+            return {"ok": True, "mode": "tts_only", "ttsGpuModel": "VIZINTZOR/F5-TTS-TH-V2"}
+
+        @api.post("/")
+        @api.post("/api/v1/tts")
+        def tts_route(body: TtsBody, authorization: str | None = Header(default=None)):
+            expected = os.environ.get("PUIFAI_SELF_HOSTED_API_KEY", "").strip()
+            if expected and authorization != f"Bearer {expected}":
+                raise HTTPException(status_code=401, detail="Invalid API key")
+
+            raw_text = body.text.strip()
+            if not raw_text:
+                raise HTTPException(status_code=400, detail="Missing text")
+
+            clean_text = normalize_thai(raw_text) or "ปุยฝ้ายพร้อมช่วยแล้วค่ะ"
+            wav = self.tts.infer(
+                ref_audio=REF_24K,
+                ref_text=REF_TEXT,
+                gen_text=clean_text,
+                step=32,
+                cfg=2.0,
+                speed=1.0,
+            )
+
+            fd, out_wav = tempfile.mkstemp(suffix=".wav")
+            os.close(fd)
+            try:
+                sf.write(out_wav, wav, 24000)
+                with open(out_wav, "rb") as f:
+                    audio_bytes = f.read()
+            finally:
+                if os.path.exists(out_wav):
+                    os.remove(out_wav)
+
+            return Response(content=audio_bytes, media_type="audio/wav")
+
+        return api
+`;
+
+export const COLAB_F5_TTS_SCRIPT = `# === สร้างเสียงพูดปุยฝ้ายสไตล์ Zephyr ด้วย F5-TTS-TH-V2 (Zero-Shot Reference Cloning) ===
+# เปิด Google Colab > Runtime > Change runtime type > T4 GPU ก่อนกดรันนะคะ
+!pip -q install f5-tts-th soundfile fastapi uvicorn nest-asyncio pydantic
+!wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared
+
+import os, re, subprocess, tempfile, threading, time, urllib.request, json
+import soundfile as sf
+from IPython.display import Audio, display
+
+# 1) ข้อความต้นฉบับต้องตรงกับไฟล์เสียงอ้างอิง puifai_ref.wav แบบคำต่อคำ
+REF_TEXT = "${DEFAULT_REF_VOICE_TEXT}"
+REF_RAW = "puifai_ref_raw.wav"
+REF_WAV = "puifai_ref_24k.wav"
+
+# ตั้งค่าเชื่อมเข้าเว็บ Render อัตโนมัติ (โหมด voice-only: แชท/STT ใช้ระบบ 24 ชม. เดิม)
+PUIFAI_APP_URL = "https://puipai-ai-support.onrender.com"
+PUIFAI_SELF_HOSTED_API_KEY = "pf_live_COLAB_SECRET_KEY"
+PORT = 8899
+
+# 2) อัปโหลดไฟล์เสียงต้นแบบ puifai_ref.wav ที่ดาวน์โหลดจากหน้าแอป
+if not os.path.exists("puifai_ref.wav"):
+    try:
+        from google.colab import files
+        print("กรุณาเลือกไฟล์เสียงต้นแบบ puifai_ref.wav (ความยาวแนะนำ 2-8 วินาที)")
+        uploaded = files.upload()
+        first_name = next(iter(uploaded.keys()))
+        os.rename(first_name, REF_RAW)
+    except Exception as e:
+        raise RuntimeError(f"ไม่พบไฟล์เสียงต้นแบบ puifai_ref.wav: {e}")
+else:
+    REF_RAW = "puifai_ref.wav"
+
+# แปลงเป็น WAV mono 24kHz และตัดเงียบหัว-ท้ายเล็กน้อยเพื่อให้โคลนน้ำเสียงได้แม่นที่สุด
+subprocess.run(
+    [
+        "ffmpeg", "-y", "-i", REF_RAW,
+        "-ac", "1", "-ar", "24000",
+        "-af", "silenceremove=start_periods=1:start_threshold=-45dB:stop_periods=-1:stop_threshold=-45dB",
+        REF_WAV,
+    ],
+    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+)
+
+# 3) โหลดโมเดล VIZINTZOR/F5-TTS-TH-V2
+from f5_tts_th.tts import TTS
+print("กำลังโหลดโมเดล F5-TTS-TH-V2 ...")
+tts = TTS(model="v2")
+
+THAI_DIGITS = ["ศูนย์", "หนึ่ง", "สอง", "สาม", "สี่", "ห้า", "หก", "เจ็ด", "แปด", "เก้า"]
+TECH_MAP = {
+    "puifai-cheer": "ปุยฝ้าย เชียร์",
+    "puifai": "ปุยฝ้าย",
+    "zephyr": "เซเฟอร์",
+    "python": "ไพธอน",
+    "html": "เอชทีเอ็มแอล",
+    "css": "ซีเอสเอส",
+    "javascript": "จาวาสคริปต์",
+    "typescript": "ไทป์สคริปต์",
+    "react": "รีแอค",
+    "render": "เรนเดอร์",
+    "colab": "โคแล็บ",
+    "api": "เอพีไอ",
+    "ai": "เอไอ",
+    "gpu": "จีพียู",
+    "app": "แอป",
+    "ok": "โอเค",
+}
+
+def int_to_thai(n: int) -> str:
+    if n == 0: return "ศูนย์"
+    if n < 0: return "ลบ" + int_to_thai(-n)
+    units = ["", "สิบ", "ร้อย", "พัน", "หมื่น", "แสน"]
+    if n >= 1000000:
+        return int_to_thai(n // 1000000) + "ล้าน" + (int_to_thai(n % 1000000) if n % 1000000 else "")
+    s = str(n)
+    out = []
+    for i, ch in enumerate(s):
+        d, pos = int(ch), len(s) - i - 1
+        if d == 0: continue
+        if pos == 0 and d == 1 and len(s) > 1: out.append("เอ็ด")
+        elif pos == 1 and d == 2: out.append("ยี่สิบ")
+        elif pos == 1 and d == 1: out.append("สิบ")
+        else: out.append(THAI_DIGITS[d] + units[pos])
+    return "".join(out)
+
+def normalize_thai(text: str) -> str:
+    out = text
+    for eng, th in TECH_MAP.items():
+        out = re.sub(rf"\\b{re.escape(eng)}\\b", f" {th} ", out, flags=re.IGNORECASE)
+    out = re.sub(r"\\d+\\.\\d+", lambda m: "จุด".join(int_to_thai(int(p)) for p in m.group(0).split(".")), out)
+    out = re.sub(r"\\d+", lambda m: int_to_thai(int(m.group(0))), out)
+    out = re.sub(r"[^ก-๙\\s]", " ", out)
+    return re.sub(r"\\s+", " ", out).strip()
+
+def synthesize_f5(text: str, speed: float = 1.0) -> bytes:
+    clean_text = normalize_thai(text) or "ปุยฝ้ายพร้อมช่วยแล้วค่ะ"
+    wav = tts.infer(
+        ref_audio=REF_WAV,
+        ref_text=REF_TEXT,
+        gen_text=clean_text,
+        step=32,
+        cfg=2.0,
+        speed=speed,
+    )
+    fd, out_wav = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
+    try:
+        sf.write(out_wav, wav, 24000)
+        with open(out_wav, "rb") as f:
+            return f.read()
+    finally:
+        if os.path.exists(out_wav):
+            os.remove(out_wav)
+
+# 4) ทดสอบสร้างเสียงจริงทันที 1 ประโยคให้ฟังก่อน!
+test_bytes = synthesize_f5("สวัสดีค่ะ นี่คือเสียงสังเคราะห์ของน้องปุยฝ้ายที่ใช้เสียงต้นแบบเซเฟอร์เลยนะคะ ลองฟังดูว่าน่ารักถูกใจไหม")
+with open("puifai_f5_test.wav", "wb") as f:
+    f.write(test_bytes)
+print("ตัวอย่างเสียงปุยฝ้าย (F5-TTS-TH-V2):")
+display(Audio("puifai_f5_test.wav"))
+
+# 5) เปิดเป็นเซิร์ฟเวอร์ TTS-Only เชื่อมเข้าเว็บ Render อัตโนมัติ
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import Response
+from pydantic import BaseModel
+import nest_asyncio, uvicorn
+
+os.system("pkill -f cloudflared >/dev/null 2>&1 || true")
+nest_asyncio.apply()
+app = FastAPI(title="PuiFai F5-TTS-TH-V2 Voice Worker")
+
+class TtsReq(BaseModel):
+    text: str
+
+@app.get("/health")
+def health():
+    return {
+        "ok": True,
+        "mode": "tts_only",
+        "ttsGpuModel": "VIZINTZOR/F5-TTS-TH-V2",
+    }
+
+@app.post("/api/v1/tts")
+def tts_api(payload: TtsReq, authorization: str | None = Header(default=None)):
+    if PUIFAI_SELF_HOSTED_API_KEY and authorization != f"Bearer {PUIFAI_SELF_HOSTED_API_KEY}":
+        raise HTTPException(status_code=401, detail="Invalid API key")
+    audio = synthesize_f5(payload.text)
+    return Response(content=audio, media_type="audio/wav")
+
+def run_server():
+    uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="warning")
+
+threading.Thread(target=run_server, daemon=True).start()
+time.sleep(2)
+
+tunnel_proc = subprocess.Popen(
+    ["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{PORT}"],
+    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+)
+public_url = None
+for line in tunnel_proc.stdout:
+    m = re.search(r"https://[a-z0-9-]+\\.trycloudflare\\.com", line)
+    if m:
+        public_url = m.group(0)
+        break
+
+if public_url:
+    print(f"F5-TTS Tunnel URL: {public_url}")
+    req = urllib.request.Request(
+        f"{PUIFAI_APP_URL}/api/v1/internal/register-worker",
+        data=json.dumps({"baseUrl": public_url}).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {PUIFAI_SELF_HOSTED_API_KEY}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            print("เชื่อมต่อเสียง F5-TTS-TH-V2 เข้าเว็บสำเร็จ:", r.read().decode("utf-8"))
+    except Exception as reg_err:
+        print("เชื่อมต่ออัตโนมัติไม่สำเร็จ:", reg_err)
+        print(f"PUIFAI_SELF_HOSTED_TTS_URL={public_url}/api/v1/tts")
+`;
+
 export const COLAB_ONE_CELL_SCRIPT = `# === 1) รันโค้ดช่องนี้ใน Google Colab (เปิด Runtime > Change runtime type > T4 GPU ก่อนนะคะ) ===
 !pip -q install -U "edge-tts>=7.3.0"
 !pip -q install peft bitsandbytes fastapi uvicorn faster-whisper nest-asyncio
@@ -838,8 +1208,18 @@ CMD ["uvicorn", "serve_puifai_api:app", "--host", "0.0.0.0", "--port", "7860"]
 `,
   },
   {
+    filename: "modal_f5_tts.py",
+    label: "สคริปต์ Deploy เสียง F5-TTS-TH-V2 บน Modal.com (ปิดจอมือถือได้ 24 ชม. เครดิตฟรี $30/เดือน)",
+    content: MODAL_F5_TTS_SCRIPT,
+  },
+  {
+    filename: "f5_tts_puifai_colab.py",
+    label: "สคริปต์โคลน/สังเคราะห์เสียงไทยสไตล์ Zephyr ด้วย F5-TTS-TH-V2 (Zero-Shot บน Colab GPU)",
+    content: COLAB_F5_TTS_SCRIPT,
+  },
+  {
     filename: "TRAIN_GUIDE_TH.md",
-    label: "คู่มือเปิดระบบ 24 ชม. (ไม่ต้องเปิดมือถือ) + Hugging Face + Google Colab",
+    label: "คู่มือเปิดระบบ 24 ชม. (ไม่ต้องเปิดมือถือ) + Modal.com + Hugging Face + Google Colab",
     content: `# คู่มือเปิดน้องปุยฝ้าย 24 ชั่วโมง (ไม่ต้องเปิดจอมือถือค้าง และไม่ใช้ Gemini)
 
 ## วิธีที่ 1: เร็วที่สุด 1 บรรทัด (Groq ฟรี + เสียงในตัว Render 24 ชม.)
@@ -847,15 +1227,31 @@ CMD ["uvicorn", "serve_puifai_api:app", "--host", "0.0.0.0", "--port", "7860"]
 2. ใน **Render > Environment** เพิ่ม \`GROQ_API_KEY=gsk_...\` แล้วบันทึก (ลบ \`PUIFAI_SELF_HOSTED_URL\` เก่าที่เป็น \`.trycloudflare.com\` ออกถ้ามี)
 3. ใช้งานได้ 24 ชม. แม้ปิดจอมือถือ (แชทด้วย Llama 3.3 70B + ถอดเสียง Whisper Large v3 + เสียงหญิงไทย Neural ในตัว Render)
 
-## วิธีที่ 2: โฮสต์เสียงสังเคราะห์ VITS + Whisper เอง 24 ชม. (Hugging Face Spaces ฟรี)
+## วิธีที่ 2 (แนะนำสำหรับเสียงสไตล์ Zephyr 24 ชม.): Modal.com + F5-TTS-TH-V2
+ไม่ต้องเปิดจอมือถือค้าง จ่ายเฉพาะวินาทีที่กดฟังเสียง (มีเครดิตฟรี **$30/เดือน** และตั้งลิมิตงบไม่ให้เกินได้):
+1. ในหน้า **ผู้พัฒนา > ชุดข้อมูลเทรนและสคริปต์** ดาวน์โหลดไฟล์ \`puifai_ref.wav\` และ \`modal_f5_tts.py\`
+2. เปิด Terminal (คอมพิวเตอร์ หรือ Google Cloud Shell ฟรี) แล้วรัน:
+${BT}bash
+pip install modal && modal setup
+modal volume create puifai-f5-cache
+modal volume put puifai-f5-cache puifai_ref.wav /puifai_ref.wav
+modal secret create puifai-secret PUIFAI_SELF_HOSTED_API_KEY=pf_live_COLAB_SECRET_KEY
+modal deploy modal_f5_tts.py
+${BT}
+3. นำ URL ที่แสดงหลัง Deploy (\`https://...modal.run\`) ไปวางใน **Render > Environment**:
+   - \`PUIFAI_SELF_HOSTED_TTS_URL=https://...modal.run\`
+   - \`PUIFAI_SELF_HOSTED_API_KEY=pf_live_COLAB_SECRET_KEY\`
+4. เสร็จแล้วปิดคอมพิวเตอร์/พักจอมือถือได้เลยค่ะ ระบบจะปลุก GPU เฉพาะตอนกดฟังเสียง และพักตัวเองอัตโนมัติ
+
+## วิธีที่ 3: โฮสต์เสียงสังเคราะห์ VITS + Whisper เอง 24 ชม. (Hugging Face Spaces ฟรี)
 1. สร้าง Space แบบ **Docker** (ฟรี CPU 16GB RAM) บน Hugging Face Spaces
 2. อัปโหลด \`Dockerfile\`, \`serve_puifai_api.py\`, \`train_requirements.txt\` จากชุดไฟล์นี้
 3. ตั้งค่า Secrets ใน Space: \`PUIFAI_SELF_HOSTED_API_KEY=pf_live_COLAB_SECRET_KEY\`
 4. นำลิงก์ถาวร \`https://<user>-<space>.hf.space/api/v1/tts\` และ \`/stt\` ไปใส่ใน Render Env (คู่กับ \`GROQ_API_KEY\`)
 
-## วิธีที่ 3: เสริมโมเดล LoRA บน Google Colab T4 (เปิดเฉพาะตอนอยากใช้โมเดลตัวเอง)
+## วิธีที่ 4: ทดลองชั่วคราวบน Google Colab T4
 1. ตั้ง \`PUIFAI_SELF_HOSTED_API_KEY=pf_live_COLAB_SECRET_KEY\` ใน Render ครั้งเดียว
-2. รัน \`colab_puifai_launcher.py\` ใน Colab เมื่อเปิดใช้งาน — และเมื่อปิด Colab/พักมือถือ Render จะสลับกลับโหมด 24 ชม. ให้อัตโนมัติทันทีค่ะ
+2. รัน \`f5_tts_puifai_colab.py\` หรือ \`colab_puifai_launcher.py\` ใน Colab เมื่อเปิดใช้งาน
 
 ## เมื่ออยากปรับนิสัยเฉพาะตัวเพิ่ม (Fine-tune ด้วย .jsonl)
 1. กด **ส่งออก .jsonl** จากหน้าตั้งค่า/ผู้พัฒนา อัปโหลดไฟล์ \`puifai-training.jsonl\` เข้า Colab
