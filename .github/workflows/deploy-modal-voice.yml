@@ -1,0 +1,60 @@
+name: Deploy Modal Voice (F5-TTS-TH-V2)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Modal CLI
+        run: python -m pip install -U modal
+
+      - name: Verify Modal secrets
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: |
+          if [ -z "$MODAL_TOKEN_ID" ] || [ -z "$MODAL_TOKEN_SECRET" ]; then
+            echo "::error::กรุณาเพิ่ม MODAL_TOKEN_ID และ MODAL_TOKEN_SECRET ใน GitHub > Settings > Secrets and variables > Actions ก่อนกดรันค่ะ"
+            exit 1
+          fi
+
+      - name: Upload reference voice & deploy to Modal
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          PUIFAI_KEY: ${{ secrets.PUIFAI_SELF_HOSTED_API_KEY || 'pf_live_COLAB_SECRET_KEY' }}
+          PUIFAI_APP_URL: "https://puipai-ai-support.onrender.com"
+        run: |
+          set -euo pipefail
+          python -m modal volume create puifai-f5-cache >/dev/null 2>&1 || true
+          python -m modal volume put --force puifai-f5-cache modal_deploy/puifai_ref.wav /puifai_ref.wav
+          python -m modal secret create --force puifai-secret "PUIFAI_SELF_HOSTED_API_KEY=${PUIFAI_KEY}"
+          DEPLOY_OUT="$(python -m modal deploy modal_deploy/modal_f5_tts.py 2>&1 | tee /dev/stderr)"
+          MODAL_URL="$(echo "${DEPLOY_OUT}" | grep -Eo 'https://[a-zA-Z0-9.-]+\.modal\.run' | head -n 1 || true)"
+
+          {
+            echo "## Deploy เสียงปุยฝ้าย (Modal.com) สำเร็จ!"
+            if [ -n "${MODAL_URL}" ]; then
+              echo "นำ 2 ค่านี้ไปวางใน **Render > Environment**:"
+              echo '```'
+              echo "PUIFAI_SELF_HOSTED_TTS_URL=${MODAL_URL}"
+              echo "PUIFAI_SELF_HOSTED_API_KEY=${PUIFAI_KEY}"
+              echo '```'
+              curl -sS -X POST "${PUIFAI_APP_URL}/api/v1/internal/register-worker" \
+                -H "Authorization: Bearer ${PUIFAI_KEY}" \
+                -H "Content-Type: application/json" \
+                -d "{\"baseUrl\":\"${MODAL_URL}\"}" >/dev/null 2>&1 || true
+            else
+              echo "ดูลิงก์ \`https://...modal.run\` ได้ใน log ด้านบนค่ะ"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
