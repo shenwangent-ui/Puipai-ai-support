@@ -7,10 +7,11 @@ export interface TrainingScriptFile {
 const BT = "```";
 
 export const COLAB_ONE_CELL_SCRIPT = `# === 1) รันโค้ดช่องนี้ใน Google Colab (เปิด Runtime > Change runtime type > T4 GPU ก่อนนะคะ) ===
-!pip -q install peft bitsandbytes fastapi uvicorn edge-tts gTTS faster-whisper nest-asyncio
+!pip -q install -U "edge-tts>=7.3.0"
+!pip -q install peft bitsandbytes fastapi uvicorn faster-whisper nest-asyncio
 !wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared
 
-import os, subprocess, time, re, urllib.request
+import json, os, re, subprocess, threading, time, urllib.request
 
 PORT = 8899  # ใช้พอร์ตเฉพาะ 8899 (เลี่ยงพอร์ต 8080 ของระบบ Colab เอง)
 
@@ -20,24 +21,27 @@ os.system("pkill -f cloudflared >/dev/null 2>&1 || true")
 os.system(f"fuser -k {PORT}/tcp >/dev/null 2>&1 || true")
 time.sleep(1)
 
-# ตั้งคีย์ภายในให้ตรงกับ PUIFAI_SELF_HOSTED_API_KEY ใน Render (เปลี่ยนได้ตามใจเลยค่ะ)
+# ตั้งคีย์และ URL ของเว็บ Render (ตั้งคีย์ PUIFAI_SELF_HOSTED_API_KEY ใน Render แค่ครั้งเดียว ไม่ต้องก๊อป Env ใหม่อีกเลย!)
+os.environ["PUIFAI_APP_URL"] = "https://puipai-ai-support.onrender.com"
 os.environ["PUIFAI_SELF_HOSTED_API_KEY"] = "pf_live_COLAB_SECRET_KEY"
 os.environ["PUIFAI_BASE_MODEL"] = "Qwen/Qwen2.5-7B-Instruct"  # 4-bit ใช้ ~5.5GB VRAM รันลื่นบน T4 15GB และภาษาไทยเก่งกว่า 3B มาก
+os.environ["PUIFAI_TTS_ENGINE"] = "auto"  # auto = Neural Bright + Local GPU VITS Backup (ไม่ใช้ gTTS หุ่นยนต์เด็ดขาด)
 
-# เขียนไฟล์เซิร์ฟเวอร์ serve_puifai_api.py (ตัด Gemini ออก 100%: ใช้ Qwen 7B + edge-tts/gTTS + Whisper)
+# เขียนไฟล์เซิร์ฟเวอร์ serve_puifai_api.py (ตัด Gemini ออก 100%: Qwen 7B + PuiFai Neural Voice + Whisper)
 with open("serve_puifai_api.py", "w", encoding="utf-8") as f:
-    f.write('''import base64, io, os, subprocess, tempfile, wave
+    f.write('''import base64, os, re, subprocess, tempfile, wave
 import edge_tts
 import numpy as np
-from gtts import gTTS
 from fastapi import FastAPI, Header, HTTPException
 from faster_whisper import WhisperModel
 from peft import PeftModel
 from pydantic import BaseModel
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, VitsModel
 
 BASE_MODEL = os.environ.get("PUIFAI_BASE_MODEL", "Qwen/Qwen2.5-7B-Instruct")
+TTS_GPU_MODEL = os.environ.get("PUIFAI_TTS_GPU_MODEL", "VIZINTZOR/MMS-TTS-THAI-FEMALEV2")
+TTS_ENGINE = os.environ.get("PUIFAI_TTS_ENGINE", "auto").strip().lower()
 LORA_PATH = os.environ.get("PUIFAI_MODEL_PATH", "./puifai-cheer-lora")
 INTERNAL_API_KEY = os.environ.get("PUIFAI_SELF_HOSTED_API_KEY", "").strip()
 
@@ -60,8 +64,120 @@ else:
     model = base_model
 model.eval()
 
+tts_tokenizer = None
+tts_model = None
+try:
+    print(f"Loading local GPU Thai Neural Female TTS: {TTS_GPU_MODEL} ...")
+    tts_tokenizer = AutoTokenizer.from_pretrained(TTS_GPU_MODEL)
+    tts_model = VitsModel.from_pretrained(TTS_GPU_MODEL)
+    if torch.cuda.is_available():
+        tts_model = tts_model.to("cuda")
+    tts_model.eval()
+except Exception as tts_load_err:
+    print(f"Warning: Local GPU TTS failed to preload: {tts_load_err}")
+
 print("Loading Whisper STT model (CPU int8, zero cuDNN issues) ...")
 whisper = WhisperModel("small", device="cpu", compute_type="int8")
+
+THAI_DIGITS = ["ศูนย์", "หนึ่ง", "สอง", "สาม", "สี่", "ห้า", "หก", "เจ็ด", "แปด", "เก้า"]
+TECH_WORD_MAP = {
+    "puifai-cheer": "ปุยฝ้าย เชียร์",
+    "puifai": "ปุยฝ้าย",
+    "cheer": "เชียร์",
+    "python": "ไพธอน",
+    "html": "เอชทีเอ็มแอล",
+    "css": "ซีเอสเอส",
+    "javascript": "จาวาสคริปต์",
+    "typescript": "ไทป์สคริปต์",
+    "react": "รีแอค",
+    "render": "เรนเดอร์",
+    "colab": "โคแล็บ",
+    "github": "กิตฮับ",
+    "api": "เอพีไอ",
+    "ai": "เอไอ",
+    "gpu": "จีพียู",
+    "app": "แอป",
+    "ok": "โอเค",
+}
+
+def int_to_thai(n: int) -> str:
+    if n == 0:
+        return "ศูนย์"
+    if n < 0:
+        return "ลบ" + int_to_thai(-n)
+    units = ["", "สิบ", "ร้อย", "พัน", "หมื่น", "แสน", "ล้าน"]
+    if n >= 1000000:
+        return int_to_thai(n // 1000000) + "ล้าน" + (int_to_thai(n % 1000000) if n % 1000000 else "")
+    s = str(n)
+    out = []
+    length = len(s)
+    for i, ch in enumerate(s):
+        d = int(ch)
+        pos = length - i - 1
+        if d == 0:
+            continue
+        if pos == 0 and d == 1 and length > 1:
+            out.append("เอ็ด")
+        elif pos == 1 and d == 2:
+            out.append("ยี่สิบ")
+        elif pos == 1 and d == 1:
+            out.append("สิบ")
+        else:
+            out.append(THAI_DIGITS[d] + units[pos])
+    return "".join(out)
+
+def normalize_thai_for_vits(text: str) -> str:
+    out = text
+    for eng, th in TECH_WORD_MAP.items():
+        out = re.sub(rf"\\b{re.escape(eng)}\\b", f" {th} ", out, flags=re.IGNORECASE)
+    out = re.sub(r"\\d+\\.\\d+", lambda m: "จุด".join(int_to_thai(int(p)) for p in m.group(0).split(".")), out)
+    out = re.sub(r"\\d+", lambda m: int_to_thai(int(m.group(0))), out)
+    out = re.sub(r"[^ก-๙\\s]", " ", out)
+    return re.sub(r"\\s+", " ", out).strip()
+
+def shape_puifai_audio(in_path: str, pitch_factor: float = 1.045) -> bytes:
+    fd_out, out_path = tempfile.mkstemp(suffix=".mp3")
+    os.close(fd_out)
+    try:
+        tempo = round(1.0 / pitch_factor, 4)
+        af = (
+            f"aresample=24000,asetrate=24000*{pitch_factor},aresample=24000,atempo={tempo},"
+            "highpass=f=85,equalizer=f=3200:width_type=o:width=1.4:g=2.2,dynaudnorm"
+        )
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", in_path, "-af", af, "-ar", "24000", "-ac", "1", "-b:a", "128k", out_path],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        with open(out_path, "rb") as f:
+            return f.read()
+    finally:
+        if os.path.exists(out_path):
+            os.remove(out_path)
+
+def synthesize_local_gpu_vits(text: str) -> bytes:
+    if tts_model is None or tts_tokenizer is None:
+        raise RuntimeError("Local GPU VITS model is not loaded")
+    clean_thai = normalize_thai_for_vits(text)
+    if not clean_thai:
+        clean_thai = "ปุยฝ้ายพร้อมช่วยแล้วค่ะ"
+    inputs = tts_tokenizer(clean_thai, return_tensors="pt")
+    if torch.cuda.is_available():
+        inputs = {k: v.to("cuda") for k, v in inputs.items()}
+    with torch.no_grad():
+        waveform = tts_model(**inputs).waveform[0].detach().cpu().numpy()
+    pcm16 = (np.clip(waveform, -1.0, 1.0) * 32767.0).astype(np.int16)
+    fd_wav, raw_wav = tempfile.mkstemp(suffix=".wav")
+    os.close(fd_wav)
+    try:
+        with wave.open(raw_wav, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(int(tts_model.config.sampling_rate))
+            wf.writeframes(pcm16.tobytes())
+        return shape_puifai_audio(raw_wav, pitch_factor=1.055)
+    finally:
+        if os.path.exists(raw_wav):
+            os.remove(raw_wav)
 
 def verify_key(authorization: str | None):
     if not INTERNAL_API_KEY:
@@ -92,7 +208,12 @@ class SttPayload(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "model": BASE_MODEL, "loraLoaded": os.path.exists(os.path.join(LORA_PATH, "adapter_config.json"))}
+    return {
+        "ok": True,
+        "model": BASE_MODEL,
+        "ttsGpuModel": TTS_GPU_MODEL if tts_model is not None else None,
+        "loraLoaded": os.path.exists(os.path.join(LORA_PATH, "adapter_config.json")),
+    }
 
 @app.post("/api/v1/chat")
 def chat_endpoint(payload: ChatPayload, authorization: str | None = Header(default=None)):
@@ -117,23 +238,42 @@ def chat_endpoint(payload: ChatPayload, authorization: str | None = Header(defau
 @app.post("/api/v1/tts")
 async def tts_endpoint(payload: TtsPayload, authorization: str | None = Header(default=None)):
     verify_key(authorization)
-    buf = io.BytesIO()
-    try:
-        comm = edge_tts.Communicate(payload.text, voice="th-TH-PremwadeeNeural")
-        async for chunk in comm.stream():
-            if chunk["type"] == "audio":
-                buf.write(chunk["data"])
-    except Exception:
-        buf = io.BytesIO()
+    audio_bytes = b""
+    engine_used = ""
 
-    if buf.tell() == 0:
+    if TTS_ENGINE != "local_gpu":
+        fd_raw, raw_mp3 = tempfile.mkstemp(suffix=".mp3")
+        os.close(fd_raw)
         try:
-            tts = gTTS(text=payload.text, lang="th", slow=False)
-            tts.write_to_fp(buf)
+            comm = edge_tts.Communicate(
+                payload.text,
+                voice="th-TH-PremwadeeNeural",
+                pitch="+18Hz",
+                rate="+6%",
+            )
+            await comm.save(raw_mp3)
+            if os.path.getsize(raw_mp3) > 0:
+                audio_bytes = shape_puifai_audio(raw_mp3, pitch_factor=1.04)
+                engine_used = "puifai-neural-bright"
+        except Exception as edge_err:
+            print(f"Edge neural TTS skipped ({edge_err}); switching to local GPU VITS")
+            audio_bytes = b""
+        finally:
+            if os.path.exists(raw_mp3):
+                os.remove(raw_mp3)
+
+    if not audio_bytes:
+        try:
+            audio_bytes = synthesize_local_gpu_vits(payload.text)
+            engine_used = "puifai-vits-gpu"
         except Exception as err:
             raise HTTPException(status_code=503, detail=f"TTS unavailable: {err}")
 
-    return {"audioBase64": base64.b64encode(buf.getvalue()).decode("ascii"), "audioMimeType": "audio/mpeg"}
+    return {
+        "audioBase64": base64.b64encode(audio_bytes).decode("ascii"),
+        "audioMimeType": "audio/mpeg",
+        "engine": engine_used,
+    }
 
 @app.post("/api/v1/stt")
 def stt_endpoint(payload: SttPayload, authorization: str | None = Header(default=None)):
@@ -187,20 +327,61 @@ for _ in range(180):
 else:
     raise RuntimeError("Server did not start in time")
 
+def register_worker(tunnel_url, retries=5):
+    app_url = os.environ["PUIFAI_APP_URL"].rstrip("/")
+    last_err = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(
+                f"{app_url}/api/v1/internal/register-worker",
+                data=json.dumps({"baseUrl": tunnel_url}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {os.environ['PUIFAI_SELF_HOSTED_API_KEY']}",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as err:
+            last_err = err
+            if attempt < retries - 1:
+                time.sleep(3)
+    raise last_err
+
+def start_heartbeat(tunnel_url):
+    def _loop():
+        while proc.poll() is None:
+            time.sleep(55)
+            try:
+                register_worker(tunnel_url)
+            except Exception:
+                pass
+    threading.Thread(target=_loop, daemon=True).start()
+
 proc = subprocess.Popen(
     ["/usr/local/bin/cloudflared", "tunnel", "--url", f"http://127.0.0.1:{PORT}"],
     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
 )
+registered = False
 for line in proc.stdout:
     m = re.search(r"https://[a-z0-9-]+\\.trycloudflare\\.com", line)
-    if m:
+    if m and not registered:
         url = m.group(0)
-        print("\\n=== คัดลอกค่า 4 บรรทัดนี้ไปใส่ใน Render > Environment ได้เลยค่ะ ===")
-        print(f"PUIFAI_SELF_HOSTED_URL={url}/api/v1/chat")
-        print(f"PUIFAI_SELF_HOSTED_TTS_URL={url}/api/v1/tts")
-        print(f"PUIFAI_SELF_HOSTED_STT_URL={url}/api/v1/stt")
-        print(f"PUIFAI_SELF_HOSTED_API_KEY={os.environ['PUIFAI_SELF_HOSTED_API_KEY']}")
-        print("==============================================================\\n")
+        registered = True
+        try:
+            res = register_worker(url)
+            start_heartbeat(url)
+            print(f"\\n✅ เชื่อมต่อ Colab เข้า {os.environ['PUIFAI_APP_URL']} อัตโนมัติสำเร็จแล้วค่ะ! ({url})")
+            print("🎉 ไม่ต้องคัดลอกค่า Env ไปวางใน Render อีกต่อไป — เปิดหน้าเว็บคุยกับน้องปุยฝ้ายได้เลย\\n")
+        except Exception as err:
+            print(f"\\n⚠️ เชื่อมต่ออัตโนมัติไม่สำเร็จ ({err}) — ตรวจว่า Render ตั้งค่า PUIFAI_SELF_HOSTED_API_KEY ตรงกับในสคริปต์แล้วหรือยังนะคะ")
+            print("=== ค่าสำรองสำหรับวางใน Render > Environment ===")
+            print(f"PUIFAI_SELF_HOSTED_URL={url}/api/v1/chat")
+            print(f"PUIFAI_SELF_HOSTED_TTS_URL={url}/api/v1/tts")
+            print(f"PUIFAI_SELF_HOSTED_STT_URL={url}/api/v1/stt")
+            print(f"PUIFAI_SELF_HOSTED_API_KEY={os.environ['PUIFAI_SELF_HOSTED_API_KEY']}")
+            print("=================================================\\n")
     if proc.poll() is not None:
         break
 `;
@@ -296,24 +477,25 @@ if __name__ == "__main__":
   },
   {
     filename: "serve_puifai_api.py",
-    label: "เซิร์ฟเวอร์ FastAPI ครบ แชท + เสียงไทย + ถอดเสียง (Qwen + edge-tts/gTTS + Whisper)",
+    label: "เซิร์ฟเวอร์ FastAPI ครบ แชท + เสียงไทยปุยฝ้าย + ถอดเสียง (Qwen + VITS GPU + Whisper)",
     content: `import base64
-import io
 import os
+import re
 import subprocess
 import tempfile
 import wave
 import edge_tts
 import numpy as np
-from gtts import gTTS
 from fastapi import FastAPI, Header, HTTPException
 from faster_whisper import WhisperModel
 from peft import PeftModel
 from pydantic import BaseModel
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, VitsModel
 
 BASE_MODEL = os.environ.get("PUIFAI_BASE_MODEL", "Qwen/Qwen2.5-7B-Instruct")
+TTS_GPU_MODEL = os.environ.get("PUIFAI_TTS_GPU_MODEL", "VIZINTZOR/MMS-TTS-THAI-FEMALEV2")
+TTS_ENGINE = os.environ.get("PUIFAI_TTS_ENGINE", "auto").strip().lower()
 LORA_PATH = os.environ.get("PUIFAI_MODEL_PATH", "./puifai-cheer-lora")
 INTERNAL_API_KEY = os.environ.get("PUIFAI_SELF_HOSTED_API_KEY", "").strip()
 
@@ -338,7 +520,122 @@ else:
     model = base_model
 model.eval()
 
+tts_tokenizer = None
+tts_model = None
+try:
+    tts_tokenizer = AutoTokenizer.from_pretrained(TTS_GPU_MODEL)
+    tts_model = VitsModel.from_pretrained(TTS_GPU_MODEL)
+    if torch.cuda.is_available():
+        tts_model = tts_model.to("cuda")
+    tts_model.eval()
+except Exception as tts_load_err:
+    print(f"Warning: Local GPU TTS failed to preload: {tts_load_err}")
+
 whisper = WhisperModel("small", device="cpu", compute_type="int8")
+
+THAI_DIGITS = ["ศูนย์", "หนึ่ง", "สอง", "สาม", "สี่", "ห้า", "หก", "เจ็ด", "แปด", "เก้า"]
+TECH_WORD_MAP = {
+    "puifai-cheer": "ปุยฝ้าย เชียร์",
+    "puifai": "ปุยฝ้าย",
+    "cheer": "เชียร์",
+    "python": "ไพธอน",
+    "html": "เอชทีเอ็มแอล",
+    "css": "ซีเอสเอส",
+    "javascript": "จาวาสคริปต์",
+    "typescript": "ไทป์สคริปต์",
+    "react": "รีแอค",
+    "render": "เรนเดอร์",
+    "colab": "โคแล็บ",
+    "github": "กิตฮับ",
+    "api": "เอพีไอ",
+    "ai": "เอไอ",
+    "gpu": "จีพียู",
+    "app": "แอป",
+    "ok": "โอเค",
+}
+
+
+def int_to_thai(n: int) -> str:
+    if n == 0:
+        return "ศูนย์"
+    if n < 0:
+        return "ลบ" + int_to_thai(-n)
+    units = ["", "สิบ", "ร้อย", "พัน", "หมื่น", "แสน", "ล้าน"]
+    if n >= 1000000:
+        return int_to_thai(n // 1000000) + "ล้าน" + (int_to_thai(n % 1000000) if n % 1000000 else "")
+    s = str(n)
+    out = []
+    length = len(s)
+    for i, ch in enumerate(s):
+        d = int(ch)
+        pos = length - i - 1
+        if d == 0:
+            continue
+        if pos == 0 and d == 1 and length > 1:
+            out.append("เอ็ด")
+        elif pos == 1 and d == 2:
+            out.append("ยี่สิบ")
+        elif pos == 1 and d == 1:
+            out.append("สิบ")
+        else:
+            out.append(THAI_DIGITS[d] + units[pos])
+    return "".join(out)
+
+
+def normalize_thai_for_vits(text: str) -> str:
+    out = text
+    for eng, th in TECH_WORD_MAP.items():
+        out = re.sub(rf"\\b{re.escape(eng)}\\b", f" {th} ", out, flags=re.IGNORECASE)
+    out = re.sub(r"\\d+\\.\\d+", lambda m: "จุด".join(int_to_thai(int(p)) for p in m.group(0).split(".")), out)
+    out = re.sub(r"\\d+", lambda m: int_to_thai(int(m.group(0))), out)
+    out = re.sub(r"[^ก-๙\\s]", " ", out)
+    return re.sub(r"\\s+", " ", out).strip()
+
+
+def shape_puifai_audio(in_path: str, pitch_factor: float = 1.045) -> bytes:
+    fd_out, out_path = tempfile.mkstemp(suffix=".mp3")
+    os.close(fd_out)
+    try:
+        tempo = round(1.0 / pitch_factor, 4)
+        af = (
+            f"aresample=24000,asetrate=24000*{pitch_factor},aresample=24000,atempo={tempo},"
+            "highpass=f=85,equalizer=f=3200:width_type=o:width=1.4:g=2.2,dynaudnorm"
+        )
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", in_path, "-af", af, "-ar", "24000", "-ac", "1", "-b:a", "128k", out_path],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        with open(out_path, "rb") as f:
+            return f.read()
+    finally:
+        if os.path.exists(out_path):
+            os.remove(out_path)
+
+
+def synthesize_local_gpu_vits(text: str) -> bytes:
+    if tts_model is None or tts_tokenizer is None:
+        raise RuntimeError("Local GPU VITS model is not loaded")
+    clean_thai = normalize_thai_for_vits(text) or "ปุยฝ้ายพร้อมช่วยแล้วค่ะ"
+    inputs = tts_tokenizer(clean_thai, return_tensors="pt")
+    if torch.cuda.is_available():
+        inputs = {k: v.to("cuda") for k, v in inputs.items()}
+    with torch.no_grad():
+        waveform = tts_model(**inputs).waveform[0].detach().cpu().numpy()
+    pcm16 = (np.clip(waveform, -1.0, 1.0) * 32767.0).astype(np.int16)
+    fd_wav, raw_wav = tempfile.mkstemp(suffix=".wav")
+    os.close(fd_wav)
+    try:
+        with wave.open(raw_wav, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(int(tts_model.config.sampling_rate))
+            wf.writeframes(pcm16.tobytes())
+        return shape_puifai_audio(raw_wav, pitch_factor=1.055)
+    finally:
+        if os.path.exists(raw_wav):
+            os.remove(raw_wav)
 
 
 def verify_key(authorization: str | None):
@@ -378,6 +675,7 @@ def health():
     return {
         "ok": True,
         "model": BASE_MODEL,
+        "ttsGpuModel": TTS_GPU_MODEL if tts_model is not None else None,
         "loraLoaded": os.path.exists(os.path.join(LORA_PATH, "adapter_config.json")),
     }
 
@@ -415,25 +713,41 @@ def chat_endpoint(payload: ChatPayload, authorization: str | None = Header(defau
 @app.post("/api/v1/tts")
 async def tts_endpoint(payload: TtsPayload, authorization: str | None = Header(default=None)):
     verify_key(authorization)
-    buf = io.BytesIO()
-    try:
-        comm = edge_tts.Communicate(payload.text, voice="th-TH-PremwadeeNeural")
-        async for chunk in comm.stream():
-            if chunk["type"] == "audio":
-                buf.write(chunk["data"])
-    except Exception:
-        buf = io.BytesIO()
+    audio_bytes = b""
+    engine_used = ""
 
-    if buf.tell() == 0:
+    if TTS_ENGINE != "local_gpu":
+        fd_raw, raw_mp3 = tempfile.mkstemp(suffix=".mp3")
+        os.close(fd_raw)
         try:
-            tts = gTTS(text=payload.text, lang="th", slow=False)
-            tts.write_to_fp(buf)
+            comm = edge_tts.Communicate(
+                payload.text,
+                voice="th-TH-PremwadeeNeural",
+                pitch="+18Hz",
+                rate="+6%",
+            )
+            await comm.save(raw_mp3)
+            if os.path.getsize(raw_mp3) > 0:
+                audio_bytes = shape_puifai_audio(raw_mp3, pitch_factor=1.04)
+                engine_used = "puifai-neural-bright"
+        except Exception as edge_err:
+            print(f"Edge neural TTS skipped ({edge_err}); switching to local GPU VITS")
+            audio_bytes = b""
+        finally:
+            if os.path.exists(raw_mp3):
+                os.remove(raw_mp3)
+
+    if not audio_bytes:
+        try:
+            audio_bytes = synthesize_local_gpu_vits(payload.text)
+            engine_used = "puifai-vits-gpu"
         except Exception as err:
             raise HTTPException(status_code=503, detail=f"TTS unavailable: {err}")
 
     return {
-        "audioBase64": base64.b64encode(buf.getvalue()).decode("ascii"),
+        "audioBase64": base64.b64encode(audio_bytes).decode("ascii"),
         "audioMimeType": "audio/mpeg",
+        "engine": engine_used,
     }
 
 
@@ -482,8 +796,7 @@ peft>=0.13.0
 trl>=0.12.0
 accelerate>=1.0.0
 bitsandbytes>=0.44.0
-edge-tts>=6.1.12
-gTTS>=2.5.0
+edge-tts>=7.3.0
 faster-whisper>=1.1.0
 fastapi>=0.115.0
 uvicorn[standard]>=0.34.0
@@ -495,12 +808,11 @@ pydantic>=2.10.0
     label: "คู่มือรันบน Google Colab + เทรน .jsonl + เชื่อม Render",
     content: `# คู่มือใช้โมเดลโอเพนซอร์สบน Google Colab (ตัด Gemini ออก 100%)
 
-## วิธีที่เร็วที่สุด (เริ่มใช้ได้ทันทีใน 3 นาทีบน Colab ฟรี)
-1. เปิด https://colab.research.google.com แล้วสร้าง Notebook ใหม่
-2. ไปที่เมนู **Runtime > Change runtime type > T4 GPU** (สำคัญมาก)
-3. วางโค้ดจากไฟล์ \`colab_puifai_launcher.py\` ลงในช่องแรกแล้วกด **Run (▶)**
-4. รอโหลดโมเดล ~2–3 นาที จะขึ้นลิงก์ \`https://xxxx.trycloudflare.com\`
-5. นำ 4 บรรทัดที่ได้ไปใส่ใน **Render > Environment** ของ \`Puipai-ai-support\` (ไม่ต้องใส่ \`GEMINI_API_KEY\` เลยก็ได้!)
+## วิธีที่เร็วที่สุด (ตั้งคีย์บน Render ครั้งเดียวจบ — รัน Colab แล้วเชื่อมให้อัตโนมัติ)
+1. ใน **Render > Environment** ตั้งค่า \`PUIFAI_SELF_HOSTED_API_KEY=pf_live_COLAB_SECRET_KEY\` แค่ครั้งเดียว (ไม่ต้องใส่ลิงก์ URL ซ้ำแล้ว)
+2. เปิด https://colab.research.google.com แล้วเลือก **Runtime > Change runtime type > T4 GPU**
+3. วางโค้ดจากไฟล์ \`colab_puifai_launcher.py\` ลงในช่องเดียวแล้วกด **Run (▶)**
+4. รอโหลดโมเดล ~2–3 นาที สคริปต์จะเชื่อมลิงก์เข้า Render ให้อัตโนมัติ พร้อมใช้งานทันทีโดยไม่ต้องแก้ Render Env อีกเลยค่ะ
 
 ## เมื่ออยากปรับนิสัยเฉพาะตัวเพิ่ม (Fine-tune ด้วย .jsonl)
 1. กด **ส่งออก .jsonl** จากหน้าตั้งค่า/ผู้พัฒนา อัปโหลดไฟล์ \`puifai-training.jsonl\` เข้า Colab

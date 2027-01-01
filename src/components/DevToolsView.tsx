@@ -76,6 +76,8 @@ export function DevToolsView({
     chatBackend: string;
     ttsBackend: string;
     sttBackend: string;
+    workerSource?: string;
+    workerConnectedAt?: number | null;
     ttsCooldownActive: boolean;
     codingDailyLimit: number;
   } | null>(null);
@@ -307,25 +309,27 @@ export function DevToolsView({
           </div>
 
           <p className="text-xs text-[#64748B] leading-relaxed">
-            เมื่อเทรนโมเดลและเปิดเซิร์ฟเวอร์ GPU (<span className="font-mono">serve_puifai_api.py</span>) เสร็จแล้ว เพียงตั้งค่าตัวแปรสภาพแวดล้อมด้านบน (ดูตัวอย่างใน <span className="font-mono">.env.example</span>) ระบบทั้งหมดจะสลับไปใช้เซิร์ฟเวอร์ของคุณทันทีโดยไม่ต้องแก้โค้ดค่ะ
+            {gatewayStatus?.workerSource === "auto_registered" && gatewayStatus.workerConnectedAt
+              ? `เชื่อมต่อจากเครื่อง Colab อัตโนมัติแล้ว (อัปเดตล่าสุด ${new Date(gatewayStatus.workerConnectedAt).toLocaleTimeString("th-TH")}) — ไม่ต้องก๊อป Env ลง Render ซ้ำแล้วค่ะ`
+              : "ตั้งค่า PUIFAI_SELF_HOSTED_API_KEY ใน Render แค่ครั้งเดียว หลังจากนั้นกดรัน Colab ระบบจะส่งลิงก์มาเชื่อมต่อให้เว็บนี้อัตโนมัติทุกครั้งโดยไม่ต้องแก้ Render Environment อีกเลยค่ะ"}
           </p>
 
           <div className="rounded-2xl border border-[#E2E8F0] bg-[#F8FAFC] p-4 sm:p-5 space-y-2.5">
             <h2 className="text-sm font-medium text-[#1E293B]">
-              ขั้นตอนขึ้นระบบจริงบน Render (ขั้นตอนที่ 1–4)
+              ขั้นตอนขึ้นระบบจริงบน Render (ตั้งครั้งเดียวจบ)
             </h2>
             <ol className="text-xs text-[#475569] space-y-1.5 list-decimal pl-4 leading-relaxed">
               <li>
-                เปิด Render Dashboard กด <span className="font-medium text-[#1E293B]">New + &gt; Blueprint</span> เลือก GitHub Repo นี้ (ไฟล์ <span className="font-mono">render.yaml</span> และ <span className="font-mono">.nvmrc</span> ตั้ง Node 22 และ <span className="font-mono">/api/health</span> ไว้ให้แล้ว) แล้วใส่ <span className="font-mono">GEMINI_API_KEY</span>
+                ตั้งค่า <span className="font-mono text-[#1E293B]">PUIFAI_SELF_HOSTED_API_KEY=pf_live_COLAB_SECRET_KEY</span> ใน Render &gt; Environment แค่ครั้งเดียว (ไม่ต้องคอยเปลี่ยนลิงก์อีกต่อไป)
               </li>
               <li>
-                นำโดเมน <span className="font-mono">*.onrender.com</span> ที่ได้ไปเพิ่มใน Firebase Console &gt; Authentication &gt; Settings &gt; Authorized domains
+                เปิด Render ผ่าน <span className="font-mono">render.yaml</span> และเพิ่มโดเมนจริงใน Firebase Authorized domains เมื่อผูกโดเมนแล้ว
               </li>
               <li>
                 ช่องเชื่อมระบบล็อกอินเดิมของพี่ยังรอรับอยู่ พร้อมสลับแทนปุ่ม Google ชั่วคราวเมื่อพี่ส่งรายละเอียด API/OAuth มา
               </li>
               <li>
-                เมื่อเปิดเซิร์ฟเวอร์ GPU จากแท็บเทรนโมเดลแล้ว ให้ใส่ค่า <span className="font-mono">PUIFAI_SELF_HOSTED_*</span> ใน Environment ของ Render เพื่อเปิดใช้งานไม่จำกัด 100%
+                ทุกครั้งที่กดรันโค้ดใน Colab แท็บ <span className="font-medium text-[#1E293B]">เทรนโมเดล</span> Colab จะลงทะเบียนตัวเองเข้า Render ให้อัตโนมัติภายใน ~2 นาทีค่ะ
               </li>
             </ol>
           </div>
@@ -448,16 +452,27 @@ export function DevToolsView({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="text-sm font-medium text-[#1E293B]">
-                  รันบน Google Colab GPU ฟรี (ตัด Gemini ออก 100%)
+                  รันบน Google Colab GPU ฟรี (เชื่อม Render อัตโนมัติ ไม่ต้องก๊อป Env)
                 </h2>
                 <p className="text-xs text-[#64748B]">
-                  เปิด Google Colab เลือก <span className="font-mono">Runtime &gt; T4 GPU</span> วางโค้ดนี้ในช่องเดียว แล้วเอาลิงก์ที่ได้ไปใส่ใน Render &gt; Environment ได้ทันที
+                  เลือก <span className="font-mono">Runtime &gt; T4 GPU</span> วางโค้ดนี้ในช่องเดียวแล้วกด Play — สคริปต์จะเชื่อมตัวเองเข้าเว็บนี้ให้อัตโนมัติทันทีค่ะ
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => {
-                  navigator.clipboard.writeText(COLAB_ONE_CELL_SCRIPT).catch(() => undefined);
+                  const targetOrigin =
+                    typeof window !== "undefined" &&
+                    window.location.origin.startsWith("https://") &&
+                    !window.location.hostname.includes("aistudio") &&
+                    !window.location.hostname.endsWith(".run.app")
+                      ? window.location.origin
+                      : "https://puipai-ai-support.onrender.com";
+                  const script = COLAB_ONE_CELL_SCRIPT.replace(
+                    'os.environ["PUIFAI_APP_URL"] = "https://puipai-ai-support.onrender.com"',
+                    `os.environ["PUIFAI_APP_URL"] = "${targetOrigin}"`
+                  );
+                  navigator.clipboard.writeText(script).catch(() => undefined);
                   setCopiedColab(true);
                   window.setTimeout(() => setCopiedColab(false), 2000);
                 }}

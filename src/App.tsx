@@ -576,13 +576,11 @@ export default function App() {
         if (
           (code === "tts_quota_exceeded" || code === "tts_unavailable" || code === "tts_error") &&
           typeof window !== "undefined" &&
-          "speechSynthesis" in window &&
-          speakLocalText(text, messageId, true)
+          "speechSynthesis" in window
         ) {
           setFallbackSpeech({ messageId, text });
-        } else {
-          setErrorMessage(friendlyFetchError(err, "เล่นเสียงไม่สำเร็จ"));
         }
+        setErrorMessage(friendlyFetchError(err, "เล่นเสียงปุยฝ้ายไม่สำเร็จ ลองเช็กการเชื่อมต่อเซิร์ฟเวอร์เสียงอีกครั้งนะคะ"));
       } finally {
         inFlightTtsRef.current.delete(cacheKey);
         setLoadingAudioMessageId(null);

@@ -25,13 +25,13 @@ function openCacheDb(): Promise<IDBDatabase | null> {
 export async function makeAudioCacheKey(text: string): Promise<string> {
   const normalized = text.trim().slice(0, 1200);
   if (typeof crypto !== "undefined" && crypto.subtle) {
-    const data = new TextEncoder().encode(`zephyr:${normalized}`);
+    const data = new TextEncoder().encode(`puifai-voice-v3:${normalized}`);
     const digest = await crypto.subtle.digest("SHA-256", data);
     return Array.from(new Uint8Array(digest))
       .map((b) => b.toString(16).padStart(2, "0"))
       .join("");
   }
-  return `zephyr:${normalized.length}:${normalized.slice(0, 48)}`;
+  return `puifai-voice-v3:${normalized.length}:${normalized.slice(0, 48)}`;
 }
 
 export async function getCachedAudioBlob(key: string): Promise<Blob | null> {

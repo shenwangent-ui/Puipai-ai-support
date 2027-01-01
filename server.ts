@@ -15,9 +15,75 @@ const DATA_DIR = process.env.PUIFAI_DATA_DIR
   : path.resolve(__dirname, "data");
 const TTS_CACHE_DIR = path.join(DATA_DIR, "tts_cache");
 const API_KEYS_FILE = path.join(DATA_DIR, "puifai_keys.json");
+const WORKER_CONFIG_FILE = path.join(DATA_DIR, "worker_config.json");
 const FIREBASE_CONFIG_FILE = path.resolve(__dirname, "firebase-applet-config.json");
 
 fs.mkdirSync(TTS_CACHE_DIR, { recursive: true });
+
+interface WorkerRegistration {
+  baseUrl: string;
+  updatedAt: number;
+  model?: string;
+  ttsGpuModel?: string;
+}
+
+function loadWorkerConfig(): WorkerRegistration | null {
+  try {
+    if (!fs.existsSync(WORKER_CONFIG_FILE)) return null;
+    const parsed = JSON.parse(fs.readFileSync(WORKER_CONFIG_FILE, "utf-8")) as Partial<WorkerRegistration>;
+    if (typeof parsed.baseUrl === "string" && parsed.baseUrl.startsWith("https://")) {
+      return {
+        baseUrl: parsed.baseUrl.replace(/\/+$/, ""),
+        updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
+        model: typeof parsed.model === "string" ? parsed.model : undefined,
+        ttsGpuModel: typeof parsed.ttsGpuModel === "string" ? parsed.ttsGpuModel : undefined,
+      };
+    }
+  } catch {
+    // Ignore corrupt worker cache
+  }
+  return null;
+}
+
+function saveWorkerConfig(reg: WorkerRegistration): void {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(WORKER_CONFIG_FILE, JSON.stringify(reg, null, 2), "utf-8");
+}
+
+let activeWorker: WorkerRegistration | null = loadWorkerConfig();
+
+function isPublicHttpsWorkerUrl(raw: string): string | null {
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== "https:") return null;
+    const host = u.hostname.toLowerCase();
+    if (
+      !host ||
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "0.0.0.0" ||
+      host === "::1" ||
+      host.endsWith(".local") ||
+      host.endsWith(".internal") ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+    ) {
+      return null;
+    }
+    return `${u.origin}${u.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return null;
+  }
+}
+
+function timingSafeMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf-8");
+  const bufB = Buffer.from(b, "utf-8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
 interface RegisteredApiKey {
   keyHash: string;
@@ -152,12 +218,39 @@ const TRANSCRIBE_MODEL = "gemini-3.5-transcribe";
 const TTS_MODEL = "gemini-3.8-flash-lite-tts";
 const TTS_MODELS = [TTS_MODEL, "gemini-3.8-flash-tts"] as const;
 
-// Optional self-hosted PuiFai GPU server overrides (set in env to switch off cloud fallback with zero code edits).
+// Optional self-hosted PuiFai GPU server overrides (either static env vars or auto-registered dynamically from Colab).
 const SELF_HOSTED_CHAT_URL = (process.env.PUIFAI_SELF_HOSTED_URL || "").trim();
 const SELF_HOSTED_API_KEY = (process.env.PUIFAI_SELF_HOSTED_API_KEY || "").trim();
+const WORKER_SECRET = (process.env.PUIFAI_WORKER_SECRET || SELF_HOSTED_API_KEY).trim();
 const SELF_HOSTED_MODEL = (process.env.PUIFAI_SELF_HOSTED_MODEL || MODEL_NAME).trim();
 const SELF_HOSTED_TTS_URL = (process.env.PUIFAI_SELF_HOSTED_TTS_URL || "").trim();
 const SELF_HOSTED_STT_URL = (process.env.PUIFAI_SELF_HOSTED_STT_URL || "").trim();
+
+function getSelfHostedEndpoints(): {
+  chatUrl: string;
+  ttsUrl: string;
+  sttUrl: string;
+  source: "auto_registered" | "env" | "cloud_fallback";
+  updatedAt: number | null;
+} {
+  if (activeWorker?.baseUrl) {
+    const base = activeWorker.baseUrl;
+    return {
+      chatUrl: `${base}/api/v1/chat`,
+      ttsUrl: `${base}/api/v1/tts`,
+      sttUrl: `${base}/api/v1/stt`,
+      source: "auto_registered",
+      updatedAt: activeWorker.updatedAt,
+    };
+  }
+  return {
+    chatUrl: SELF_HOSTED_CHAT_URL,
+    ttsUrl: SELF_HOSTED_TTS_URL,
+    sttUrl: SELF_HOSTED_STT_URL,
+    source: SELF_HOSTED_CHAT_URL ? "env" : "cloud_fallback",
+    updatedAt: null,
+  };
+}
 
 // Fixed signature voice for น้องปุยฝ้าย so her character voice stays consistent.
 const FIXED_VOICE = "Zephyr" as const;
@@ -301,12 +394,13 @@ async function withTransientRetry<T>(fn: () => Promise<T>): Promise<T> {
 
 function extractApiError(err: unknown): { status: number; message: string } {
   const { status, rawMessage } = getRawErrorText(err);
+  const endpoints = getSelfHostedEndpoints();
 
-  if (!SELF_HOSTED_CHAT_URL && !process.env.GEMINI_API_KEY) {
+  if (!endpoints.chatUrl && !process.env.GEMINI_API_KEY) {
     return {
       status: 500,
       message:
-        "ยังไม่ได้ตั้งค่าโมเดลหลังบ้าน (PUIFAI_SELF_HOSTED_URL สำหรับเซิร์ฟเวอร์ตัวเอง หรือ GEMINI_API_KEY สำรอง) ใน Environment Variables ของเซิร์ฟเวอร์",
+        "ยังไม่ได้ตั้งค่าโมเดลหลังบ้าน (เปิด Colab เพื่อเชื่อมต่ออัตโนมัติ หรือตั้งค่า GEMINI_API_KEY สำรอง)",
     };
   }
   if (
@@ -332,6 +426,19 @@ function extractApiError(err: unknown): { status: number; message: string } {
       status: 429,
       message:
         "มีการส่งข้อความหรือสร้างเสียงถี่เกินโควตาต่อนาทีนิดนึง ลองพักสัก 10–20 วินาทีแล้วคุยกับปุยฝ้ายต่อได้เลยน้า",
+    };
+  }
+  if (
+    status === 530 ||
+    rawMessage.includes("HTTP 530") ||
+    rawMessage.includes("ENOTFOUND") ||
+    rawMessage.includes("ECONNREFUSED") ||
+    rawMessage.includes("fetch failed")
+  ) {
+    return {
+      status: 503,
+      message:
+        "เซิร์ฟเวอร์ GPU บน Colab หลุดการเชื่อมต่อหรือยังไม่ได้เปิดรันค่ะ — กดรันใน Colab ใหม่ได้เลย (ระบบจะเชื่อมเข้าเว็บให้อัตโนมัติ ไม่ต้องก๊อป Env ใหม่)",
     };
   }
   return { status: status >= 400 && status < 600 ? status : 500, message: rawMessage };
@@ -373,7 +480,8 @@ async function generateReply(
       : message;
 
   // Route directly to self-hosted PuiFai GPU server (or any OpenAI-compatible /v1/chat/completions endpoint).
-  if (SELF_HOSTED_CHAT_URL) {
+  const { chatUrl } = getSelfHostedEndpoints();
+  if (chatUrl) {
     const safeTurns = Array.isArray(history)
       ? history
           .filter(
@@ -395,7 +503,7 @@ async function generateReply(
       ...safeTurns,
       { role: "user", content: message },
     ];
-    const isOpenAiEndpoint = /\/chat\/completions\/?$/i.test(SELF_HOSTED_CHAT_URL);
+    const isOpenAiEndpoint = /\/chat\/completions\/?$/i.test(chatUrl);
     const payload = isOpenAiEndpoint
       ? {
           model: SELF_HOSTED_MODEL,
@@ -410,7 +518,7 @@ async function generateReply(
           tone,
           systemPrompt,
         };
-    const resp = await fetch(SELF_HOSTED_CHAT_URL, {
+    const resp = await fetch(chatUrl, {
       method: "POST",
       headers,
       body: JSON.stringify(payload),
@@ -463,7 +571,8 @@ async function synthesizeSpeechBuffer(
   }
 
   // Serve from persistent SHA-256 audio disk cache first (instant replay, zero quota burn).
-  const cacheKey = sha256Hex(`${SELF_HOSTED_TTS_URL ? "self" : FIXED_VOICE}:${cleaned}`);
+  const { ttsUrl } = getSelfHostedEndpoints();
+  const cacheKey = sha256Hex(`${ttsUrl ? "self-v3" : FIXED_VOICE}:${cleaned}`);
   const cachePath = path.join(TTS_CACHE_DIR, `${cacheKey}.wav`);
   if (fs.existsSync(cachePath)) {
     const buf = fs.readFileSync(cachePath);
@@ -471,12 +580,12 @@ async function synthesizeSpeechBuffer(
   }
 
   // Route directly to self-hosted Thai TTS server when configured (unlimited!).
-  if (SELF_HOSTED_TTS_URL) {
+  if (ttsUrl) {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (SELF_HOSTED_API_KEY) {
       headers.Authorization = `Bearer ${SELF_HOSTED_API_KEY}`;
     }
-    const resp = await fetch(SELF_HOSTED_TTS_URL, {
+    const resp = await fetch(ttsUrl, {
       method: "POST",
       headers,
       body: JSON.stringify({ text: cleaned, voice: FIXED_VOICE, language: "th-TH" }),
@@ -582,12 +691,13 @@ async function synthesizeSpeechBuffer(
 }
 
 async function transcribeAudio(audioBase64: string, mimeType: string): Promise<string> {
-  if (SELF_HOSTED_STT_URL) {
+  const { sttUrl } = getSelfHostedEndpoints();
+  if (sttUrl) {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (SELF_HOSTED_API_KEY) {
       headers.Authorization = `Bearer ${SELF_HOSTED_API_KEY}`;
     }
-    const resp = await fetch(SELF_HOSTED_STT_URL, {
+    const resp = await fetch(sttUrl, {
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -717,7 +827,8 @@ async function evaluateResponseWithAiJudge(
   ].join("\n");
 
   let rawJson = "{}";
-  if (SELF_HOSTED_CHAT_URL && !process.env.GEMINI_API_KEY) {
+  const { chatUrl } = getSelfHostedEndpoints();
+  if (chatUrl && !process.env.GEMINI_API_KEY) {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (SELF_HOSTED_API_KEY) {
       headers.Authorization = `Bearer ${SELF_HOSTED_API_KEY}`;
@@ -726,7 +837,7 @@ async function evaluateResponseWithAiJudge(
       { role: "system", content: "ตอบเป็น JSON เท่านั้น: {\"status\":\"pass\"|\"warn\"|\"fail\",\"score\":0..100,\"reason\":\"...\"}" },
       { role: "user", content: judgePrompt },
     ];
-    const resp = await fetch(SELF_HOSTED_CHAT_URL, {
+    const resp = await fetch(chatUrl, {
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -811,13 +922,16 @@ app.set("trust proxy", 1);
 app.use(express.json({ limit: "25mb" }));
 
 app.get("/api/health", (_req, res) => {
+  const endpoints = getSelfHostedEndpoints();
   res.json({
     ok: true,
     service: MODEL_NAME,
     uptimeSec: Math.floor(process.uptime()),
-    chatBackend: SELF_HOSTED_CHAT_URL ? "self_hosted" : "cloud_fallback",
-    ttsBackend: SELF_HOSTED_TTS_URL ? "self_hosted" : "cloud_fallback",
-    sttBackend: SELF_HOSTED_STT_URL ? "self_hosted" : "cloud_fallback",
+    chatBackend: endpoints.chatUrl ? "self_hosted" : "cloud_fallback",
+    ttsBackend: endpoints.ttsUrl ? "self_hosted" : "cloud_fallback",
+    sttBackend: endpoints.sttUrl ? "self_hosted" : "cloud_fallback",
+    workerSource: endpoints.source,
+    workerConnectedAt: endpoints.updatedAt,
   });
 });
 
@@ -882,8 +996,9 @@ app.post("/api/tts", async (req, res) => {
     });
   } catch (err) {
     const { status, message } = extractApiError(err);
+    const { ttsUrl } = getSelfHostedEndpoints();
     const code =
-      !SELF_HOSTED_TTS_URL && !process.env.GEMINI_API_KEY
+      !ttsUrl && !process.env.GEMINI_API_KEY
         ? "tts_unavailable"
         : status === 429
           ? "tts_quota_exceeded"
@@ -892,9 +1007,75 @@ app.post("/api/tts", async (req, res) => {
   }
 });
 
+// --- Auto-Registration Endpoint for Colab / RunPod GPU Worker (Zero Env Copy-Paste!) ---
+app.post("/api/v1/internal/register-worker", async (req, res) => {
+  if (!WORKER_SECRET) {
+    res.status(503).json({
+      error: "กรุณาตั้งค่า PUIFAI_SELF_HOSTED_API_KEY ใน Render Environment 1 ครั้งก่อนใช้งานค่ะ",
+    });
+    return;
+  }
+
+  const authHeader = req.headers.authorization || "";
+  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  if (!token || !timingSafeMatch(token, WORKER_SECRET)) {
+    res.status(401).json({ error: "Invalid worker secret" });
+    return;
+  }
+
+  const rawBaseUrl = typeof req.body?.baseUrl === "string" ? req.body.baseUrl : "";
+  const normalizedUrl = isPublicHttpsWorkerUrl(rawBaseUrl);
+  if (!normalizedUrl) {
+    res.status(400).json({ error: "Invalid public HTTPS baseUrl" });
+    return;
+  }
+
+  // Verify the worker is actually alive before switching traffic onto it
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const healthRes = await fetch(`${normalizedUrl}/health`, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!healthRes.ok) {
+      res.status(422).json({ error: `Worker /health returned HTTP ${healthRes.status}` });
+      return;
+    }
+    const healthJson = (await healthRes.json().catch(() => ({}))) as {
+      ok?: boolean;
+      model?: string;
+      ttsGpuModel?: string;
+    };
+    if (!healthJson.ok) {
+      res.status(422).json({ error: "Worker /health did not return ok: true" });
+      return;
+    }
+
+    const registration: WorkerRegistration = {
+      baseUrl: normalizedUrl,
+      updatedAt: Date.now(),
+      model: typeof healthJson.model === "string" ? healthJson.model : undefined,
+      ttsGpuModel: typeof healthJson.ttsGpuModel === "string" ? healthJson.ttsGpuModel : undefined,
+    };
+    activeWorker = registration;
+    saveWorkerConfig(registration);
+    res.json({
+      ok: true,
+      baseUrl: registration.baseUrl,
+      updatedAt: registration.updatedAt,
+      model: registration.model,
+      ttsGpuModel: registration.ttsGpuModel,
+    });
+  } catch (err) {
+    res.status(422).json({
+      error: `Failed to verify worker /health: ${err instanceof Error ? err.message : "unknown"}`,
+    });
+  }
+});
+
 // --- PuiFai Public API Gateway (v1) ---
 app.get("/api/v1/status", (_req, res) => {
   const now = Date.now();
+  const endpoints = getSelfHostedEndpoints();
   const minCooldownUntil = Math.min(
     ...TTS_MODELS.map((m) => ttsModelCooldowns.get(m) ?? 0)
   );
@@ -902,12 +1083,14 @@ app.get("/api/v1/status", (_req, res) => {
     minCooldownUntil > now ? Math.ceil((minCooldownUntil - now) / 1000) : 0;
   res.json({
     model: MODEL_NAME,
-    chatBackend: SELF_HOSTED_CHAT_URL ? "self_hosted" : "cloud_fallback",
-    ttsBackend: SELF_HOSTED_TTS_URL ? "self_hosted" : "cloud_fallback",
-    sttBackend: SELF_HOSTED_STT_URL ? "self_hosted" : "cloud_fallback",
-    selfHostedChatConfigured: Boolean(SELF_HOSTED_CHAT_URL),
-    selfHostedTtsConfigured: Boolean(SELF_HOSTED_TTS_URL),
-    selfHostedSttConfigured: Boolean(SELF_HOSTED_STT_URL),
+    chatBackend: endpoints.chatUrl ? "self_hosted" : "cloud_fallback",
+    ttsBackend: endpoints.ttsUrl ? "self_hosted" : "cloud_fallback",
+    sttBackend: endpoints.sttUrl ? "self_hosted" : "cloud_fallback",
+    selfHostedChatConfigured: Boolean(endpoints.chatUrl),
+    selfHostedTtsConfigured: Boolean(endpoints.ttsUrl),
+    selfHostedSttConfigured: Boolean(endpoints.sttUrl),
+    workerSource: endpoints.source,
+    workerConnectedAt: endpoints.updatedAt,
     ttsCooldownActive: cooldownRemainingSec > 0,
     ttsCooldownRemainingSec: cooldownRemainingSec,
     codingDailyLimit: CODING_DAILY_LIMIT,
@@ -915,6 +1098,7 @@ app.get("/api/v1/status", (_req, res) => {
 });
 
 app.get("/api/v1/models", (_req, res) => {
+  const endpoints = getSelfHostedEndpoints();
   res.json({
     object: "list",
     data: [
@@ -922,7 +1106,7 @@ app.get("/api/v1/models", (_req, res) => {
         id: MODEL_NAME,
         object: "model",
         status: "available",
-        backend: SELF_HOSTED_CHAT_URL ? "self_hosted" : "cloud_fallback",
+        backend: endpoints.chatUrl ? "self_hosted" : "cloud_fallback",
         capabilities: ["chat", "coding", "html-preview", "voice-zephyr"],
       },
       {
