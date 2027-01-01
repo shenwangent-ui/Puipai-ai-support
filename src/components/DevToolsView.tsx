@@ -297,7 +297,7 @@ export function DevToolsView({
               <p className="text-sm font-medium text-[#1E293B] mt-0.5">
                 {gatewayStatus?.ttsBackend === "self_hosted"
                   ? "เซิร์ฟเวอร์ของตัวเอง"
-                  : "เสียงหญิงไทย Neural ในตัว Render (24 ชม.)"}
+                  : "เสียงสังเคราะห์หญิงไทย VITS ในตัว Render (24 ชม.)"}
               </p>
               <p className="font-mono text-[11px] text-[#94A3B8] mt-0.5">PUIFAI_SELF_HOSTED_TTS_URL</p>
             </div>

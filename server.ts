@@ -5,8 +5,8 @@ import fs from "fs";
 import http from "http";
 import path from "path";
 import { fileURLToPath } from "url";
-import { Communicate } from "edge-tts-universal";
 import { GoogleGenAI } from "@google/genai";
+import { synthesizeLocalThaiTts, warmupLocalThaiTts } from "./server/localThaiTts.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -762,37 +762,7 @@ async function callSelfHostedTts(ttsUrl: string, cleaned: string): Promise<Buffe
 }
 
 async function synthesizeBuiltInNeuralTts(cleaned: string): Promise<Buffer> {
-  const runStream = async () => {
-    const communicate = new Communicate(cleaned, {
-      voice: "th-TH-PremwadeeNeural",
-      pitch: "+18Hz",
-      rate: "+6%",
-      connectionTimeout: 4500,
-    });
-    const chunks: Buffer[] = [];
-    for await (const chunk of communicate.stream()) {
-      if (chunk.type === "audio" && chunk.data) {
-        chunks.push(Buffer.isBuffer(chunk.data) ? chunk.data : Buffer.from(chunk.data));
-      }
-    }
-    const buf = Buffer.concat(chunks);
-    if (buf.length === 0) {
-      throw new Error("ไม่ได้รับข้อมูลเสียงจากเอนจินเสียงในตัว");
-    }
-    return buf;
-  };
-
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      runStream(),
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error("Built-in neural TTS timeout")), 6500);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+  return await synthesizeLocalThaiTts(cleaned, DATA_DIR);
 }
 
 async function synthesizeSpeechBuffer(
@@ -1796,6 +1766,9 @@ async function start() {
 
   httpServer.listen(PORT, "0.0.0.0", () => {
     console.log(`PuiFai-Cheer server listening on http://localhost:${PORT}`);
+    if (process.env.NODE_ENV === "production" && !SELF_HOSTED_TTS_URL) {
+      setTimeout(() => warmupLocalThaiTts(DATA_DIR), 3000);
+    }
   });
 }
 
