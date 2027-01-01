@@ -298,10 +298,10 @@ export function ChatView({
             onKeyDown={handleKeyDown}
             placeholder={
               isRecording
-                ? "กำลังฟังอยู่ พูดจบแล้วกดหยุดน้า"
-                : "พิมพ์คุย หรือสั่งสร้างเว็บได้เลย..."
+                ? "กำลังฟังอยู่..."
+                : "พิมพ์คุยกับปุยฝ้าย..."
             }
-            className="flex-1 min-h-[44px] max-h-[120px] px-4 py-[10px] rounded-2xl bg-[#F8FAFC] border border-[#E2E8F0] text-[15px] leading-[22px] text-[#1E293B] placeholder:text-[#94A3B8] resize-none focus:outline-none focus:border-[#3B82F6] focus:bg-white transition-colors"
+            className="flex-1 min-w-0 min-h-[44px] max-h-[120px] px-3.5 sm:px-4 py-[10px] rounded-2xl bg-[#F8FAFC] border border-[#E2E8F0] text-[15px] leading-[22px] text-[#1E293B] placeholder:text-[#94A3B8] resize-none focus:outline-none focus:border-[#3B82F6] focus:bg-white transition-colors"
           />
 
           <button
