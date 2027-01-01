@@ -184,7 +184,12 @@ function stripForLocalSpeech(raw: string): string {
 
 const THAI_COMBINING_RE = /[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]/;
 
-function splitSpeechPhrases(raw: string, maxChars = 48): string[] {
+const thaiPhraseSegmenter =
+  typeof Intl !== "undefined" && "Segmenter" in Intl
+    ? new Intl.Segmenter("th", { granularity: "word" })
+    : null;
+
+function splitSpeechPhrases(raw: string, maxChars = 26): string[] {
   const cleaned = raw
     .replace(/```([a-zA-Z0-9_-]*)\n[\s\S]*?```/g, (_m, lang: string) =>
       lang && lang.toLowerCase().includes("html")
@@ -200,11 +205,23 @@ function splitSpeechPhrases(raw: string, maxChars = 48): string[] {
   if (!cleaned) return [];
   if (cleaned.length <= maxChars) return [cleaned];
 
-  const words = cleaned.split(" ").filter(Boolean);
+  const rawWords = cleaned.split(" ").filter(Boolean);
+  const tokens: string[] = [];
+  for (const w of rawWords) {
+    if (w.length <= maxChars || !thaiPhraseSegmenter) {
+      tokens.push(w);
+    } else {
+      for (const seg of thaiPhraseSegmenter.segment(w)) {
+        if (seg.segment) tokens.push(seg.segment);
+      }
+    }
+    tokens.push(" ");
+  }
+
   const phrases: string[] = [];
   let current = "";
 
-  const pushPiece = (piece: string) => {
+  const pushOversized = (piece: string) => {
     let start = 0;
     while (start < piece.length) {
       let end = Math.min(start + maxChars, piece.length);
@@ -213,29 +230,34 @@ function splitSpeechPhrases(raw: string, maxChars = 48): string[] {
           end += 1;
         }
       }
-      phrases.push(piece.slice(start, end));
+      const slice = piece.slice(start, end).trim();
+      if (slice) phrases.push(slice);
       start = end;
     }
   };
 
-  for (const w of words) {
-    if (w.length > maxChars) {
-      if (current) {
-        phrases.push(current);
+  for (const tok of tokens) {
+    if (tok === " ") {
+      if (current && !current.endsWith(" ")) {
+        current += " ";
+      }
+      continue;
+    }
+    if (tok.length > maxChars) {
+      if (current.trim()) {
+        phrases.push(current.trim());
         current = "";
       }
-      pushPiece(w);
-    } else if (!current) {
-      current = w;
-    } else if (current.length + 1 + w.length <= maxChars) {
-      current += " " + w;
+      pushOversized(tok);
+    } else if (!current || current.length + tok.length <= maxChars) {
+      current += tok;
     } else {
-      phrases.push(current);
-      current = w;
+      if (current.trim()) phrases.push(current.trim());
+      current = tok;
     }
   }
-  if (current) phrases.push(current);
-  return phrases.slice(0, 8);
+  if (current.trim()) phrases.push(current.trim());
+  return phrases.slice(0, 12);
 }
 
 function friendlyFetchError(err: unknown, fallback: string): string {
@@ -572,9 +594,9 @@ export default function App() {
       if (!pending) {
         pending = (async () => {
           let lastErr: Error | null = null;
-          for (let attempt = 0; attempt < 2; attempt += 1) {
+          for (let attempt = 0; attempt < 3; attempt += 1) {
             const controller = new AbortController();
-            const timer = window.setTimeout(() => controller.abort(), 32_000);
+            const timer = window.setTimeout(() => controller.abort(), 48_000);
             try {
               const res = await fetch("/api/tts?format=binary", {
                 method: "POST",
@@ -588,8 +610,8 @@ export default function App() {
                   code?: string;
                 };
                 const retryable = res.status === 502 || res.status === 503 || res.status === 504;
-                if (retryable && attempt === 0) {
-                  await new Promise((r) => window.setTimeout(r, 1200));
+                if (retryable && attempt < 2) {
+                  await new Promise((r) => window.setTimeout(r, 2500));
                   continue;
                 }
                 const fallbackMsg = retryable
@@ -615,8 +637,8 @@ export default function App() {
               } else {
                 lastErr = err as Error;
               }
-              if (attempt === 0 && !(err as { code?: string })?.code) {
-                await new Promise((r) => window.setTimeout(r, 900));
+              if (attempt < 2 && !(err as { code?: string })?.code) {
+                await new Promise((r) => window.setTimeout(r, 1500));
                 continue;
               }
               throw lastErr;
@@ -651,7 +673,7 @@ export default function App() {
         return;
       }
 
-      const phrases = splitSpeechPhrases(text, 48);
+      const phrases = splitSpeechPhrases(text, 26);
       if (phrases.length === 0) return;
 
       stopAudio();

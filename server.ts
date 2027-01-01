@@ -6,7 +6,11 @@ import http from "http";
 import path from "path";
 import { fileURLToPath } from "url";
 import { GoogleGenAI } from "@google/genai";
-import { synthesizeLocalThaiTts, warmupLocalThaiTts } from "./server/localThaiTts.ts";
+import {
+  getLocalTtsStatus,
+  synthesizeLocalThaiTts,
+  warmupLocalThaiTts,
+} from "./server/localThaiTts.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -765,6 +769,31 @@ async function synthesizeBuiltInNeuralTts(cleaned: string): Promise<Buffer> {
   return await synthesizeLocalThaiTts(cleaned, DATA_DIR);
 }
 
+const inFlightTtsSynthesis = new Map<
+  string,
+  Promise<{ buffer: Buffer; mimeType: "audio/wav" | "audio/mpeg" }>
+>();
+
+function pruneTtsCacheIfNeeded(): void {
+  try {
+    const entries = fs
+      .readdirSync(TTS_CACHE_DIR)
+      .filter((n) => n.endsWith(".audio"))
+      .map((n) => {
+        const full = path.join(TTS_CACHE_DIR, n);
+        return { full, mtime: fs.statSync(full).mtimeMs };
+      });
+    if (entries.length <= 120) return;
+    entries.sort((a, b) => a.mtime - b.mtime);
+    const toRemove = entries.length - 90;
+    for (let i = 0; i < toRemove; i += 1) {
+      fs.unlinkSync(entries[i].full);
+    }
+  } catch {
+    // Non-fatal cache prune failure
+  }
+}
+
 async function synthesizeSpeechBuffer(
   text: string
 ): Promise<{ buffer: Buffer; cached: boolean; mimeType: "audio/wav" | "audio/mpeg" }> {
@@ -781,20 +810,29 @@ async function synthesizeSpeechBuffer(
     return { buffer: buf, cached: true, mimeType: detectAudioMimeType(buf) };
   }
 
+  const existingInFlight = inFlightTtsSynthesis.get(cacheKey);
+  if (existingInFlight) {
+    const result = await existingInFlight;
+    return { buffer: result.buffer, cached: false, mimeType: result.mimeType };
+  }
+
   const saveCache = (buffer: Buffer) => {
     try {
       fs.writeFileSync(cachePath, buffer);
+      pruneTtsCacheIfNeeded();
     } catch {
       // Non-fatal cache write failure
     }
   };
+
+  const pending = (async (): Promise<{ buffer: Buffer; mimeType: "audio/wav" | "audio/mpeg" }> => {
 
   // 1) Try active Colab worker first; automatically clear and fail over if tunnel went offline.
   if (activeWorker?.baseUrl) {
     try {
       const buffer = await callSelfHostedTts(`${activeWorker.baseUrl}/api/v1/tts`, cleaned);
       saveCache(buffer);
-      return { buffer, cached: false, mimeType: detectAudioMimeType(buffer) };
+      return { buffer, mimeType: detectAudioMimeType(buffer) };
     } catch (err) {
       if (isWorkerDeadError(err)) {
         console.warn("Active Colab TTS worker unreachable; clearing registration and failing over.");
@@ -811,7 +849,7 @@ async function synthesizeSpeechBuffer(
     try {
       const buffer = await callSelfHostedTts(staticEndpoints.ttsUrl, cleaned);
       saveCache(buffer);
-      return { buffer, cached: false, mimeType: detectAudioMimeType(buffer) };
+      return { buffer, mimeType: detectAudioMimeType(buffer) };
     } catch (err) {
       if (!isWorkerDeadError(err)) {
         throw err;
@@ -824,7 +862,7 @@ async function synthesizeSpeechBuffer(
   try {
     const buffer = await synthesizeBuiltInNeuralTts(cleaned);
     saveCache(buffer);
-    return { buffer, cached: false, mimeType: detectAudioMimeType(buffer) };
+    return { buffer, mimeType: detectAudioMimeType(buffer) };
   } catch (builtinErr) {
     if (!process.env.GEMINI_API_KEY) {
       throw builtinErr;
@@ -906,7 +944,16 @@ async function synthesizeSpeechBuffer(
   }
   const buffer = Buffer.from(audio.data, "base64");
   saveCache(buffer);
-  return { buffer, cached: false, mimeType: detectAudioMimeType(buffer) };
+  return { buffer, mimeType: detectAudioMimeType(buffer) };
+  })();
+
+  inFlightTtsSynthesis.set(cacheKey, pending);
+  try {
+    const result = await pending;
+    return { buffer: result.buffer, cached: false, mimeType: result.mimeType };
+  } finally {
+    inFlightTtsSynthesis.delete(cacheKey);
+  }
 }
 
 async function callSelfHostedStt(
@@ -1272,6 +1319,7 @@ app.get("/api/health", (_req, res) => {
     workerSource: endpoints.source,
     workerConnectedAt: endpoints.updatedAt,
     cloudOpenSourceModel: cloudCfg?.chatModel || null,
+    ttsStatus: getLocalTtsStatus(DATA_DIR),
   });
 });
 
@@ -1767,7 +1815,7 @@ async function start() {
   httpServer.listen(PORT, "0.0.0.0", () => {
     console.log(`PuiFai-Cheer server listening on http://localhost:${PORT}`);
     if (process.env.NODE_ENV === "production" && !SELF_HOSTED_TTS_URL) {
-      setTimeout(() => warmupLocalThaiTts(DATA_DIR), 3000);
+      setTimeout(() => warmupLocalThaiTts(DATA_DIR), 800);
     }
   });
 }

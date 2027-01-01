@@ -17,7 +17,11 @@ services:
       - key: GEMINI_API_KEY
         sync: false
       - key: PUIFAI_DATA_DIR
-        value: /tmp/puifai-data
+        value: ./data
+      - key: MALLOC_ARENA_MAX
+        value: "1"
+      - key: NODE_OPTIONS
+        value: --max-old-space-size=160
       - key: PUIFAI_SELF_HOSTED_URL
         sync: false
       - key: PUIFAI_SELF_HOSTED_API_KEY

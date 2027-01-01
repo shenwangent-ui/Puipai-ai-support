@@ -1,5 +1,7 @@
 import fs from "fs";
 import path from "path";
+import { Readable } from "stream";
+import { pipeline } from "stream/promises";
 import * as ort from "onnxruntime-node";
 
 const MODEL_ONNX_URL =
@@ -105,7 +107,7 @@ export function normalizeThaiForVits(text: string): string {
     return ` ${intToThai(Number(a))}จุด${dec} `;
   });
   out = out.replace(/\d+/g, (m) => ` ${intToThai(Number(m.slice(0, 12)))} `);
-  // Expand Thai repetition mark ๆ conservatively when stuck to a word by pausing slightly
+  // Expand Thai repetition mark ๆ conservatively with a short break
   out = out.replace(/ๆ/g, " ");
   // Keep Thai characters and spaces; turn sentence punctuation into pauses
   out = out.replace(/[^\u0E00-\u0E7F\s]/g, " ");
@@ -113,15 +115,46 @@ export function normalizeThaiForVits(text: string): string {
 }
 
 const THAI_COMBINING = /[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]/;
+const thaiWordSegmenter =
+  typeof Intl !== "undefined" && "Segmenter" in Intl
+    ? new Intl.Segmenter("th", { granularity: "word" })
+    : null;
 
-function splitLongThaiToken(token: string, maxLen = 28): string[] {
+function splitLongThaiToken(token: string, maxLen = 24): string[] {
   if (token.length <= maxLen) return [token];
+  if (thaiWordSegmenter) {
+    const pieces: string[] = [];
+    let current = "";
+    for (const seg of thaiWordSegmenter.segment(token)) {
+      const w = seg.segment;
+      if (w.length > maxLen) {
+        if (current) {
+          pieces.push(current);
+          current = "";
+        }
+        let s = 0;
+        while (s < w.length) {
+          let e = Math.min(s + maxLen, w.length);
+          while (e < w.length && e < s + maxLen + 6 && THAI_COMBINING.test(w[e])) e += 1;
+          pieces.push(w.slice(s, e));
+          s = e;
+        }
+      } else if (current.length + w.length <= maxLen) {
+        current += w;
+      } else {
+        if (current) pieces.push(current);
+        current = w;
+      }
+    }
+    if (current) pieces.push(current);
+    if (pieces.length > 0) return pieces;
+  }
+
   const parts: string[] = [];
   let start = 0;
   while (start < token.length) {
     let end = Math.min(start + maxLen, token.length);
     if (end < token.length) {
-      // Advance slightly so we never split before a combining tone/vowel mark
       while (end < token.length && end < start + maxLen + 6 && THAI_COMBINING.test(token[end])) {
         end += 1;
       }
@@ -132,7 +165,7 @@ function splitLongThaiToken(token: string, maxLen = 28): string[] {
   return parts;
 }
 
-function chunkThaiText(normalized: string, maxChunkChars = 28): string[] {
+function chunkThaiText(normalized: string, maxChunkChars = 24): string[] {
   const words = normalized.split(" ").filter(Boolean).flatMap((w) => splitLongThaiToken(w, maxChunkChars));
   const chunks: string[] = [];
   let current = "";
@@ -164,13 +197,13 @@ function encodePcm16Wav(samples: Float32Array, sampleRate: number): Buffer {
   buf.writeUInt32LE(36 + dataByteLength, 4);
   buf.write("WAVE", 8, "ascii");
   buf.write("fmt ", 12, "ascii");
-  buf.writeUInt32LE(16, 16); // PCM fmt chunk size
-  buf.writeUInt16LE(1, 20); // PCM format
-  buf.writeUInt16LE(1, 22); // Mono
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
   buf.writeUInt32LE(sampleRate, 24);
-  buf.writeUInt32LE(sampleRate * 2, 28); // Byte rate
-  buf.writeUInt16LE(2, 32); // Block align
-  buf.writeUInt16LE(16, 34); // Bits per sample
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
   buf.write("data", 36, "ascii");
   buf.writeUInt32LE(dataByteLength, 40);
 
@@ -181,38 +214,113 @@ function encodePcm16Wav(samples: Float32Array, sampleRate: number): Buffer {
   return buf;
 }
 
-async function downloadFileIfMissing(url: string, destPath: string): Promise<void> {
-  if (fs.existsSync(destPath) && fs.statSync(destPath).size > 0) return;
-  fs.mkdirSync(path.dirname(destPath), { recursive: true });
-  const tmpPath = `${destPath}.tmp-${Date.now()}`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 90_000);
-  try {
-    const res = await fetch(url, { signal: controller.signal });
-    if (!res.ok) {
-      throw new Error(`ดาวน์โหลดไฟล์เสียงไม่สำเร็จ (HTTP ${res.status})`);
+function resolveModelDir(dataDir: string): string {
+  const explicit = (process.env.PUIFAI_MODEL_DIR || "").trim();
+  if (explicit) return path.resolve(explicit);
+
+  // Avoid storing the 110 MB ONNX file in /tmp when /tmp may be RAM-backed tmpfs on small containers.
+  if (dataDir.startsWith("/tmp")) {
+    const diskDir = path.resolve(process.cwd(), "data", "models");
+    try {
+      fs.mkdirSync(diskDir, { recursive: true });
+      fs.accessSync(diskDir, fs.constants.W_OK);
+      return diskDir;
+    } catch {
+      // Fall back to dataDir if cwd is read-only
     }
-    const arrayBuf = await res.arrayBuffer();
-    fs.writeFileSync(tmpPath, Buffer.from(arrayBuf));
-    fs.renameSync(tmpPath, destPath);
-  } catch (err) {
-    if (fs.existsSync(tmpPath)) {
+  }
+  return path.join(dataDir, "models");
+}
+
+async function downloadFileStreamed(
+  url: string,
+  destPath: string,
+  minBytes: number
+): Promise<void> {
+  if (fs.existsSync(destPath) && fs.statSync(destPath).size >= minBytes) return;
+  fs.mkdirSync(path.dirname(destPath), { recursive: true });
+
+  // Clean up stale temp files from earlier aborted runs
+  const dir = path.dirname(destPath);
+  const base = path.basename(destPath);
+  for (const name of fs.readdirSync(dir)) {
+    if (name.startsWith(`${base}.tmp-`)) {
       try {
-        fs.unlinkSync(tmpPath);
+        fs.unlinkSync(path.join(dir, name));
       } catch {
-        // ignore cleanup error
+        // ignore cleanup failure
       }
     }
-    throw err;
-  } finally {
-    clearTimeout(timer);
   }
+
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const tmpPath = `${destPath}.tmp-${Date.now()}-${attempt}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 120_000);
+    try {
+      const res = await fetch(url, { signal: controller.signal });
+      if (!res.ok || !res.body) {
+        throw new Error(`ดาวน์โหลดไฟล์เสียงไม่สำเร็จ (HTTP ${res.status})`);
+      }
+
+      // Stream directly to disk (~2 MB buffer) instead of buffering 110 MB x2 in RAM.
+      const nodeStream = Readable.fromWeb(res.body as unknown as import("stream/web").ReadableStream);
+      const fileStream = fs.createWriteStream(tmpPath);
+      await pipeline(nodeStream, fileStream);
+
+      const stat = fs.statSync(tmpPath);
+      if (stat.size < minBytes) {
+        throw new Error(`ไฟล์เสียงที่ดาวน์โหลดไม่สมบูรณ์ (${stat.size} bytes)`);
+      }
+      fs.renameSync(tmpPath, destPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (fs.existsSync(tmpPath)) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("ดาวน์โหลดโมเดลเสียงไม่สำเร็จ");
 }
 
 let cachedSession: ort.InferenceSession | null = null;
 let cachedConfig: PiperConfig | null = null;
 let loadPromise: Promise<{ session: ort.InferenceSession; config: PiperConfig }> | null = null;
+let lastLoadError: string | null = null;
+let lastResolvedModelDir: string | null = null;
 let inferQueue: Promise<unknown> = Promise.resolve();
+
+export function getLocalTtsStatus(dataDir?: string): {
+  sessionLoaded: boolean;
+  loading: boolean;
+  modelReadyOnDisk: boolean;
+  lastError: string | null;
+  rssMb: number;
+} {
+  const dir = lastResolvedModelDir || (dataDir ? resolveModelDir(dataDir) : "");
+  const onnxPath = dir ? path.join(dir, "th_TH-mms_female-medium.onnx") : "";
+  const modelReadyOnDisk = Boolean(
+    onnxPath && fs.existsSync(onnxPath) && fs.statSync(onnxPath).size >= 50_000_000
+  );
+  return {
+    sessionLoaded: Boolean(cachedSession && cachedConfig),
+    loading: Boolean(loadPromise),
+    modelReadyOnDisk,
+    lastError: lastLoadError,
+    rssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+  };
+}
 
 async function ensureSession(
   dataDir: string
@@ -223,39 +331,54 @@ async function ensureSession(
   if (loadPromise) return loadPromise;
 
   loadPromise = (async () => {
-    const modelDir = path.join(dataDir, "models");
+    const modelDir = resolveModelDir(dataDir);
+    lastResolvedModelDir = modelDir;
     const onnxPath = path.join(modelDir, "th_TH-mms_female-medium.onnx");
     const jsonPath = path.join(modelDir, "th_TH-mms_female-medium.onnx.json");
 
-    await Promise.all([
-      downloadFileIfMissing(MODEL_JSON_URL, jsonPath),
-      downloadFileIfMissing(MODEL_ONNX_URL, onnxPath),
-    ]);
+    // Download sequentially to keep peak RAM negligible during startup.
+    await downloadFileStreamed(MODEL_JSON_URL, jsonPath, 500);
+    await downloadFileStreamed(MODEL_ONNX_URL, onnxPath, 50_000_000);
 
     const config = JSON.parse(fs.readFileSync(jsonPath, "utf-8")) as PiperConfig;
     const session = await ort.InferenceSession.create(onnxPath, {
       executionProviders: ["cpu"],
       intraOpNumThreads: 1,
       interOpNumThreads: 1,
-      enableCpuMemArena: false,
-      enableMemPattern: false,
-      graphOptimizationLevel: "basic",
+      executionMode: "sequential",
+      enableCpuMemArena: true,
+      enableMemPattern: true,
+      graphOptimizationLevel: "disabled",
     });
 
     cachedConfig = config;
     cachedSession = session;
+    lastLoadError = null;
     return { session, config };
-  })().finally(() => {
-    loadPromise = null;
-  });
+  })()
+    .catch((err) => {
+      lastLoadError = err instanceof Error ? err.message : String(err);
+      throw err;
+    })
+    .finally(() => {
+      loadPromise = null;
+    });
 
   return loadPromise;
 }
 
 export function warmupLocalThaiTts(dataDir: string): void {
-  void ensureSession(dataDir).catch((err) => {
-    console.warn("Background local Thai TTS warmup skipped:", err instanceof Error ? err.message : err);
-  });
+  void ensureSession(dataDir)
+    .then(() => {
+      const st = getLocalTtsStatus(dataDir);
+      console.log(`Local Thai TTS ready (rss=${st.rssMb}MB)`);
+    })
+    .catch((err) => {
+      console.warn(
+        "Background local Thai TTS warmup skipped:",
+        err instanceof Error ? err.message : err
+      );
+    });
 }
 
 function textToMmsIds(chunk: string, phonemeIdMap: Record<string, number[]>): number[] {
@@ -263,7 +386,6 @@ function textToMmsIds(chunk: string, phonemeIdMap: Record<string, number[]>): nu
   for (const ch of chunk) {
     const mapped = phonemeIdMap[ch];
     if (Array.isArray(mapped) && mapped.length > 0) {
-      // Piper's phoneme_id_map multi-id entries (e.g. "ำ": [38, 0, 0]) already embed internal PAD zeros.
       ids.push(...mapped, 0);
     }
   }
@@ -277,7 +399,8 @@ function trimEdgeSilence(samples: Float32Array, threshold = 0.004): Float32Array
   while (end > start && Math.abs(samples[end - 1]) < threshold) end -= 1;
   const padStart = Math.max(0, start - 350);
   const padEnd = Math.min(samples.length, end + 450);
-  return samples.subarray(padStart, padEnd);
+  // Copy slice into a standalone Float32Array so the underlying ONNX output tensor can be disposed cleanly.
+  return new Float32Array(samples.subarray(padStart, padEnd));
 }
 
 export async function synthesizeLocalThaiTts(rawText: string, dataDir: string): Promise<Buffer> {
@@ -290,9 +413,9 @@ export async function synthesizeLocalThaiTts(rawText: string, dataDir: string): 
     const noiseW = config.inference?.noise_w ?? 0.8;
 
     const normalized = normalizeThaiForVits(rawText) || "ปุยฝ้ายพร้อมช่วยแล้วค่ะ";
-    const chunks = chunkThaiText(normalized, 45);
+    const chunks = chunkThaiText(normalized, 24);
     const segments: Float32Array[] = [];
-    const gapSamples = Math.round(baseSampleRate * 0.1);
+    const gapSamples = Math.round(baseSampleRate * 0.09);
     let totalSamples = 0;
 
     for (let i = 0; i < chunks.length; i += 1) {
@@ -311,23 +434,31 @@ export async function synthesizeLocalThaiTts(rawText: string, dataDir: string): 
         [3]
       );
 
-      const outputs = await session.run({
-        input: inputTensor,
-        input_lengths: lengthsTensor,
-        scales: scalesTensor,
-      });
+      let outTensor: ort.Tensor | undefined;
+      try {
+        const outputs = await session.run({
+          input: inputTensor,
+          input_lengths: lengthsTensor,
+          scales: scalesTensor,
+        });
 
-      const outTensor = outputs[session.outputNames[0]];
-      const rawData = outTensor?.data;
-      if (rawData instanceof Float32Array && rawData.length > 0) {
-        const trimmed = trimEdgeSilence(rawData);
-        if (trimmed.length > 0) {
-          if (segments.length > 0) {
-            totalSamples += gapSamples;
+        outTensor = outputs[session.outputNames[0]];
+        const rawData = outTensor?.data;
+        if (rawData instanceof Float32Array && rawData.length > 0) {
+          const trimmed = trimEdgeSilence(rawData);
+          if (trimmed.length > 0) {
+            if (segments.length > 0) {
+              totalSamples += gapSamples;
+            }
+            segments.push(trimmed);
+            totalSamples += trimmed.length;
           }
-          segments.push(trimmed);
-          totalSamples += trimmed.length;
         }
+      } finally {
+        inputTensor.dispose();
+        lengthsTensor.dispose();
+        scalesTensor.dispose();
+        outTensor?.dispose();
       }
     }
 
