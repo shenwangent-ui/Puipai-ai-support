@@ -1,0 +1,357 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return (isVerified() && request.auth.token.email == 'warakon8991@gmail.com')
+        || (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isValidTone(t) {
+      return t is string && (t == 'cheerful' || t == 'coding' || t == 'warm');
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'email',
+          'tone',
+          'autoSpeak',
+          'saveHistory',
+          'allowTrainingExport',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'email',
+          'tone',
+          'autoSpeak',
+          'saveHistory',
+          'allowTrainingExport',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.displayName is string
+        && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && data.email is string
+        && data.email.size() <= 160
+        && isValidTone(data.tone)
+        && data.autoSpeak is bool
+        && data.saveHistory is bool
+        && data.allowTrainingExport is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChatMessage(data, userId) {
+      return data.keys().hasAll(['ownerId', 'role', 'content', 'viaVoice', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'role', 'content', 'viaVoice', 'createdAt'])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.role is string && (data.role == 'user' || data.role == 'assistant')
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 20000
+        && data.viaVoice is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidApiKey(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'label',
+          'keyPrefix',
+          'keyHash',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'label',
+          'keyPrefix',
+          'keyHash',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 60
+        && data.keyPrefix is string
+        && data.keyPrefix.size() >= 10 && data.keyPrefix.size() <= 20
+        && data.keyPrefix.matches('^pf_live_[a-zA-Z0-9]+$')
+        && data.keyHash is string
+        && data.keyHash.size() == 64
+        && data.keyHash.matches('^[a-f0-9]{64}$')
+        && data.status is string && (data.status == 'active' || data.status == 'revoked')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTrainingSample(data) {
+      return data.keys().hasAll(['ownerId', 'userPrompt', 'assistantReply', 'tone', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'userPrompt', 'assistantReply', 'tone', 'createdAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.userPrompt is string && data.userPrompt.size() >= 1 && data.userPrompt.size() <= 4000
+        && data.assistantReply is string && data.assistantReply.size() >= 1 && data.assistantReply.size() <= 8000
+        && isValidTone(data.tone)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidChatThread(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'title',
+          'preview',
+          'messageCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'title',
+          'preview',
+          'messageCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 80
+        && data.preview is string && data.preview.size() <= 160
+        && data.messageCount is number && data.messageCount >= 0 && data.messageCount <= 1000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().email == request.auth.token.email
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && (isOwner(userId) || isAdmin())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'tone',
+          'autoSpeak',
+          'saveHistory',
+          'allowTrainingExport',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
+
+      match /threads/{threadId} {
+        allow get: if isValidId(userId)
+          && isValidId(threadId)
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isSignedIn() && (isOwner(userId) || isAdmin());
+
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidId(threadId)
+          && isOwner(userId)
+          && isValidChatThread(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerified()
+          && isValidId(userId)
+          && isValidId(threadId)
+          && isOwner(userId)
+          && isValidChatThread(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'preview',
+            'messageCount',
+            'updatedAt'
+          ]);
+
+        allow delete: if isVerified()
+          && isValidId(userId)
+          && isValidId(threadId)
+          && (isOwner(userId) || isAdmin());
+
+        match /messages/{messageId} {
+          allow get: if isValidId(userId)
+            && isValidId(threadId)
+            && isValidId(messageId)
+            && (isOwner(userId) || isAdmin())
+            && exists(/databases/$(database)/documents/users/$(userId)/threads/$(threadId));
+
+          allow list: if isSignedIn() && (isOwner(userId) || isAdmin());
+
+          allow create: if isVerified()
+            && isValidId(userId)
+            && isValidId(threadId)
+            && isValidId(messageId)
+            && isOwner(userId)
+            && isValidChatMessage(incoming(), userId)
+            && incoming().createdAt == request.time
+            && exists(/databases/$(database)/documents/users/$(userId)/threads/$(threadId));
+
+          allow update: if false;
+
+          allow delete: if isVerified()
+            && isValidId(userId)
+            && isValidId(threadId)
+            && isValidId(messageId)
+            && (isOwner(userId) || isAdmin());
+        }
+      }
+
+      match /messages/{messageId} {
+        allow get: if isValidId(userId)
+          && isValidId(messageId)
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isSignedIn() && (isOwner(userId) || isAdmin());
+
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidId(messageId)
+          && isOwner(userId)
+          && isValidChatMessage(incoming(), userId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if false;
+
+        allow delete: if isVerified()
+          && isValidId(userId)
+          && isValidId(messageId)
+          && (isOwner(userId) || isAdmin());
+      }
+
+      match /apiKeys/{keyId} {
+        allow get: if isValidId(userId)
+          && isValidId(keyId)
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isSignedIn() && (isOwner(userId) || isAdmin());
+
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidId(keyId)
+          && isOwner(userId)
+          && isValidApiKey(incoming(), userId)
+          && incoming().status == 'active'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerified()
+          && isValidId(userId)
+          && isValidId(keyId)
+          && isValidApiKey(incoming(), userId)
+          && (isOwner(userId) || isAdmin())
+          && incoming().ownerId == existing().ownerId
+          && incoming().keyPrefix == existing().keyPrefix
+          && incoming().keyHash == existing().keyHash
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (isAdmin() || existing().status != 'revoked')
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['label', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          );
+
+        allow delete: if isVerified()
+          && isValidId(userId)
+          && isValidId(keyId)
+          && (isOwner(userId) || isAdmin());
+      }
+    }
+
+    match /trainingSamples/{sampleId} {
+      allow get: if isValidId(sampleId)
+        && isSignedIn()
+        && (isAdmin() || existing().ownerId == request.auth.uid);
+
+      allow list: if isSignedIn()
+        && (isAdmin() || resource.data.ownerId == request.auth.uid);
+
+      allow create: if isVerified()
+        && isValidId(sampleId)
+        && isValidTrainingSample(incoming())
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isVerified()
+        && isValidId(sampleId)
+        && isSignedIn()
+        && (isAdmin() || existing().ownerId == request.auth.uid);
+    }
+  }
+}

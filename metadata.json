@@ -1,0 +1,6 @@
+{
+  "name": "น้องปุยฝ้าย · PuiFai-Cheer",
+  "description": "เอไอผู้ช่วยอัจฉริยะตัวการ์ตูนน่ารักสดใส สนทนาได้ทั้งแชทและเสียง คอยรับฟังให้คำปรึกษาและให้กำลังใจ พร้อมซอร์สโค้ดภาษา Python",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

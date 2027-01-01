@@ -1,0 +1,275 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile and assistant preferences synced across devices.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name of the user",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "email": {
+          "type": "string",
+          "description": "Private email address (PII - owner or admin only)",
+          "maxLength": 160
+        },
+        "tone": {
+          "type": "string",
+          "description": "Preferred assistant mode",
+          "enum": ["cheerful", "coding", "warm"]
+        },
+        "autoSpeak": {
+          "type": "boolean",
+          "description": "Whether replies are automatically read aloud"
+        },
+        "saveHistory": {
+          "type": "boolean",
+          "description": "Whether chat history is saved"
+        },
+        "allowTrainingExport": {
+          "type": "boolean",
+          "description": "Opt-in flag allowing anonymized Q&A pairs to be saved for future fine-tuning"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp"
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "email",
+        "tone",
+        "autoSpeak",
+        "saveHistory",
+        "allowTrainingExport",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "A single chat message stored under the owning user's messages subcollection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the user who owns this message",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "description": "Message sender role",
+          "enum": ["user", "assistant"]
+        },
+        "content": {
+          "type": "string",
+          "description": "Text or fenced code content of the message",
+          "minLength": 1,
+          "maxLength": 20000
+        },
+        "viaVoice": {
+          "type": "boolean",
+          "description": "Whether the message was transcribed from voice input"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        }
+      },
+      "required": ["ownerId", "role", "content", "viaVoice", "createdAt"]
+    },
+    "PuiFaiApiKey": {
+      "title": "PuiFaiApiKey",
+      "description": "Hashed user-owned PuiFai API key metadata (plaintext key is never stored).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the user owning this API key",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "label": {
+          "type": "string",
+          "description": "Human-friendly label for the key",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "keyPrefix": {
+          "type": "string",
+          "description": "Non-secret prefix shown in UI for identification",
+          "minLength": 10,
+          "maxLength": 20,
+          "pattern": "^pf_live_[a-zA-Z0-9]+$"
+        },
+        "keyHash": {
+          "type": "string",
+          "description": "SHA-256 hex digest of the full API key",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "status": {
+          "type": "string",
+          "description": "Lifecycle status of the API key",
+          "enum": ["active", "revoked"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp"
+        }
+      },
+      "required": [
+        "ownerId",
+        "label",
+        "keyPrefix",
+        "keyHash",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TrainingSample": {
+      "title": "TrainingSample",
+      "description": "Opt-in conversation pair collected for future fine-tuning dataset export (.jsonl).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the consenting user",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userPrompt": {
+          "type": "string",
+          "description": "Prompt text submitted by the user",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "assistantReply": {
+          "type": "string",
+          "description": "Reply text generated by PuiFai-Cheer",
+          "minLength": 1,
+          "maxLength": 8000
+        },
+        "tone": {
+          "type": "string",
+          "description": "Assistant mode used for this turn",
+          "enum": ["cheerful", "coding", "warm"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        }
+      },
+      "required": ["ownerId", "userPrompt", "assistantReply", "tone", "createdAt"]
+    },
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Server-managed administrator marker document (client writes forbidden).",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["admin"]
+        }
+      },
+      "required": ["role"]
+    },
+    "ChatThread": {
+      "title": "ChatThread",
+      "description": "A named conversation thread shown in the chat history sidebar.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "preview": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "messageCount": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "preview", "messageCount", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "UserProfile" },
+      "description": "Private user profile and assistant preferences"
+    },
+    "/users/{userId}/threads/{threadId}": {
+      "schema": { "$ref": "ChatThread" },
+      "description": "Saved conversation threads for the chat history sidebar"
+    },
+    "/users/{userId}/threads/{threadId}/messages/{messageId}": {
+      "schema": { "$ref": "ChatMessage" },
+      "description": "Chat messages inside a specific conversation thread"
+    },
+    "/users/{userId}/messages/{messageId}": {
+      "schema": { "$ref": "ChatMessage" },
+      "description": "Legacy single-stream chat history for the authenticated user"
+    },
+    "/users/{userId}/apiKeys/{keyId}": {
+      "schema": { "$ref": "PuiFaiApiKey" },
+      "description": "Hashed PuiFai API keys belonging to the authenticated user"
+    },
+    "/trainingSamples/{sampleId}": {
+      "schema": { "$ref": "TrainingSample" },
+      "description": "Opt-in training dataset pairs readable/exportable by admin or owning user"
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "AdminMarker" },
+      "description": "Protected administrator lookup collection"
+    }
+  }
+}
