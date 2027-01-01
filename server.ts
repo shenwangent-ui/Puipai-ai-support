@@ -5,6 +5,7 @@ import fs from "fs";
 import http from "http";
 import path from "path";
 import { fileURLToPath } from "url";
+import { Communicate } from "edge-tts-universal";
 import { GoogleGenAI } from "@google/genai";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -51,6 +52,17 @@ function saveWorkerConfig(reg: WorkerRegistration): void {
 }
 
 let activeWorker: WorkerRegistration | null = loadWorkerConfig();
+
+function clearActiveWorker(): void {
+  activeWorker = null;
+  try {
+    if (fs.existsSync(WORKER_CONFIG_FILE)) {
+      fs.unlinkSync(WORKER_CONFIG_FILE);
+    }
+  } catch {
+    // Ignore file removal error
+  }
+}
 
 function isPublicHttpsWorkerUrl(raw: string): string | null {
   try {
@@ -218,7 +230,7 @@ const TRANSCRIBE_MODEL = "gemini-3.5-transcribe";
 const TTS_MODEL = "gemini-3.8-flash-lite-tts";
 const TTS_MODELS = [TTS_MODEL, "gemini-3.8-flash-tts"] as const;
 
-// Optional self-hosted PuiFai GPU server overrides (either static env vars or auto-registered dynamically from Colab).
+// Optional self-hosted PuiFai GPU/Space server overrides (static env vars or auto-registered dynamically from Colab).
 const SELF_HOSTED_CHAT_URL = (process.env.PUIFAI_SELF_HOSTED_URL || "").trim();
 const SELF_HOSTED_API_KEY = (process.env.PUIFAI_SELF_HOSTED_API_KEY || "").trim();
 const WORKER_SECRET = (process.env.PUIFAI_WORKER_SECRET || SELF_HOSTED_API_KEY).trim();
@@ -226,11 +238,55 @@ const SELF_HOSTED_MODEL = (process.env.PUIFAI_SELF_HOSTED_MODEL || MODEL_NAME).t
 const SELF_HOSTED_TTS_URL = (process.env.PUIFAI_SELF_HOSTED_TTS_URL || "").trim();
 const SELF_HOSTED_STT_URL = (process.env.PUIFAI_SELF_HOSTED_STT_URL || "").trim();
 
+// 24/7 Phone-Free Open-Source Cloud LLM & Whisper STT (e.g. Groq Free Tier or any OpenAI-compatible API).
+const GROQ_API_KEY = (process.env.GROQ_API_KEY || "").trim();
+const GROQ_CHAT_MODEL = (process.env.GROQ_CHAT_MODEL || "llama-3.3-70b-versatile").trim();
+const GROQ_STT_MODEL = (process.env.GROQ_STT_MODEL || "whisper-large-v3-turbo").trim();
+const CLOUD_LLM_URL = (process.env.PUIFAI_CLOUD_LLM_URL || "").trim();
+const CLOUD_LLM_KEY = (process.env.PUIFAI_CLOUD_LLM_KEY || GROQ_API_KEY).trim();
+const CLOUD_LLM_MODEL = (process.env.PUIFAI_CLOUD_LLM_MODEL || GROQ_CHAT_MODEL).trim();
+
+function getCloudOpenSourceConfig(): {
+  chatUrl: string;
+  sttUrl: string;
+  apiKey: string;
+  chatModel: string;
+  sttModel: string;
+} | null {
+  if (CLOUD_LLM_URL && CLOUD_LLM_KEY) {
+    return {
+      chatUrl: CLOUD_LLM_URL,
+      sttUrl: GROQ_API_KEY ? "https://api.groq.com/openai/v1/audio/transcriptions" : "",
+      apiKey: CLOUD_LLM_KEY,
+      chatModel: CLOUD_LLM_MODEL,
+      sttModel: GROQ_STT_MODEL,
+    };
+  }
+  if (GROQ_API_KEY) {
+    return {
+      chatUrl: "https://api.groq.com/openai/v1/chat/completions",
+      sttUrl: "https://api.groq.com/openai/v1/audio/transcriptions",
+      apiKey: GROQ_API_KEY,
+      chatModel: GROQ_CHAT_MODEL,
+      sttModel: GROQ_STT_MODEL,
+    };
+  }
+  return null;
+}
+
+function getStaticSelfHostedEndpoints(): { chatUrl: string; ttsUrl: string; sttUrl: string } {
+  return {
+    chatUrl: SELF_HOSTED_CHAT_URL,
+    ttsUrl: SELF_HOSTED_TTS_URL,
+    sttUrl: SELF_HOSTED_STT_URL,
+  };
+}
+
 function getSelfHostedEndpoints(): {
   chatUrl: string;
   ttsUrl: string;
   sttUrl: string;
-  source: "auto_registered" | "env" | "cloud_fallback";
+  source: "auto_registered" | "env" | "cloud_opensource" | "cloud_fallback";
   updatedAt: number | null;
 } {
   if (activeWorker?.baseUrl) {
@@ -243,11 +299,21 @@ function getSelfHostedEndpoints(): {
       updatedAt: activeWorker.updatedAt,
     };
   }
+  if (SELF_HOSTED_CHAT_URL || SELF_HOSTED_TTS_URL || SELF_HOSTED_STT_URL) {
+    return {
+      chatUrl: SELF_HOSTED_CHAT_URL,
+      ttsUrl: SELF_HOSTED_TTS_URL,
+      sttUrl: SELF_HOSTED_STT_URL,
+      source: "env",
+      updatedAt: null,
+    };
+  }
+  const cloudCfg = getCloudOpenSourceConfig();
   return {
-    chatUrl: SELF_HOSTED_CHAT_URL,
-    ttsUrl: SELF_HOSTED_TTS_URL,
-    sttUrl: SELF_HOSTED_STT_URL,
-    source: SELF_HOSTED_CHAT_URL ? "env" : "cloud_fallback",
+    chatUrl: "",
+    ttsUrl: "",
+    sttUrl: "",
+    source: cloudCfg ? "cloud_opensource" : "cloud_fallback",
     updatedAt: null,
   };
 }
@@ -392,15 +458,24 @@ async function withTransientRetry<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+function isWorkerDeadError(err: unknown): boolean {
+  const { status, rawMessage } = getRawErrorText(err);
+  if (status === 530 || status === 502 || status === 504) return true;
+  return /HTTP 530|HTTP 502|HTTP 504|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|fetch failed|aborted/i.test(
+    rawMessage
+  );
+}
+
 function extractApiError(err: unknown): { status: number; message: string } {
   const { status, rawMessage } = getRawErrorText(err);
   const endpoints = getSelfHostedEndpoints();
+  const cloudCfg = getCloudOpenSourceConfig();
 
-  if (!endpoints.chatUrl && !process.env.GEMINI_API_KEY) {
+  if (!endpoints.chatUrl && !cloudCfg && !process.env.GEMINI_API_KEY) {
     return {
       status: 500,
       message:
-        "ยังไม่ได้ตั้งค่าโมเดลหลังบ้าน (เปิด Colab เพื่อเชื่อมต่ออัตโนมัติ หรือตั้งค่า GEMINI_API_KEY สำรอง)",
+        "ยังไม่ได้ตั้งค่าโมเดลหลังบ้าน — แนะนำใส่ GROQ_API_KEY ใน Render (ฟรี 24 ชม. ไม่ต้องเปิดจอมือถือค้าง) หรือเปิด Colab ค่ะ",
     };
   }
   if (
@@ -419,7 +494,7 @@ function extractApiError(err: unknown): { status: number; message: string } {
       return {
         status: 429,
         message:
-          "โควตาต่อวันของระบบคลาวด์สำรองเต็มชั่วคราว สามารถตั้งค่า PUIFAI_SELF_HOSTED_URL เพื่อสลับไปใช้โมเดลของคุณเองได้ทันทีค่ะ",
+          "โควตาต่อวันของระบบคลาวด์สำรองเต็มชั่วคราว สามารถตั้งค่า GROQ_API_KEY หรือ PUIFAI_SELF_HOSTED_URL เพื่อสลับไปใช้โมเดลของคุณเองได้ทันทีค่ะ",
       };
     }
     return {
@@ -438,10 +513,127 @@ function extractApiError(err: unknown): { status: number; message: string } {
     return {
       status: 503,
       message:
-        "เซิร์ฟเวอร์ GPU บน Colab หลุดการเชื่อมต่อหรือยังไม่ได้เปิดรันค่ะ — กดรันใน Colab ใหม่ได้เลย (ระบบจะเชื่อมเข้าเว็บให้อัตโนมัติ ไม่ต้องก๊อป Env ใหม่)",
+        "เซิร์ฟเวอร์ GPU บน Colab หลุดการเชื่อมต่อหรือยังไม่ได้เปิดรันค่ะ — หากต้องการคุย 24 ชม. โดยไม่ต้องเปิดจอมือถือ แนะนำใส่ GROQ_API_KEY ใน Render ครั้งเดียวจบค่ะ",
     };
   }
   return { status: status >= 400 && status < 600 ? status : 500, message: rawMessage };
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callSelfHostedChat(
+  chatUrl: string,
+  message: string,
+  safeTurns: ChatTurn[],
+  tone: ToneKey
+): Promise<string> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (SELF_HOSTED_API_KEY) {
+    headers.Authorization = `Bearer ${SELF_HOSTED_API_KEY}`;
+  }
+  const systemPrompt = buildSystemInstruction(tone);
+  const messagesPayload = [
+    { role: "system", content: systemPrompt },
+    ...safeTurns,
+    { role: "user", content: message },
+  ];
+  const isOpenAiEndpoint = /\/chat\/completions\/?$/i.test(chatUrl);
+  const payload = isOpenAiEndpoint
+    ? {
+        model: SELF_HOSTED_MODEL,
+        messages: messagesPayload,
+        temperature: 0.7,
+      }
+    : {
+        model: SELF_HOSTED_MODEL,
+        message,
+        history: safeTurns,
+        messages: messagesPayload,
+        tone,
+        systemPrompt,
+      };
+  const resp = await fetchWithTimeout(
+    chatUrl,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    },
+    30_000
+  );
+  if (!resp.ok) {
+    const errBody = await resp.text().catch(() => "");
+    const err = new Error(
+      `เซิร์ฟเวอร์โมเดลของปุยฝ้ายตอบกลับไม่สำเร็จ (HTTP ${resp.status}) ${errBody.slice(0, 160)}`
+    ) as Error & { status?: number };
+    err.status = resp.status;
+    throw err;
+  }
+  const data = (await resp.json()) as {
+    reply?: string;
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const reply = (data.reply || data.choices?.[0]?.message?.content || "").trim();
+  if (!reply) {
+    throw new Error("เซิร์ฟเวอร์โมเดลไม่ได้ส่งข้อความตอบกลับ");
+  }
+  return reply;
+}
+
+async function generateWithCloudOpenSource(
+  message: string,
+  safeTurns: ChatTurn[],
+  tone: ToneKey
+): Promise<string> {
+  const cfg = getCloudOpenSourceConfig();
+  if (!cfg) {
+    throw new Error("ยังไม่ได้ตั้งค่า Cloud Open-Source LLM");
+  }
+  const systemPrompt = buildSystemInstruction(tone);
+  const resp = await fetchWithTimeout(
+    cfg.chatUrl,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${cfg.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: cfg.chatModel,
+        messages: [
+          { role: "system", content: systemPrompt },
+          ...safeTurns,
+          { role: "user", content: message },
+        ],
+        temperature: 0.7,
+      }),
+    },
+    25_000
+  );
+  if (!resp.ok) {
+    const errBody = await resp.text().catch(() => "");
+    const err = new Error(
+      `เซิร์ฟเวอร์แชท 24 ชม. ตอบกลับไม่สำเร็จ (HTTP ${resp.status}) ${errBody.slice(0, 160)}`
+    ) as Error & { status?: number };
+    err.status = resp.status;
+    throw err;
+  }
+  const data = (await resp.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const reply = (data.choices?.[0]?.message?.content || "").trim();
+  if (!reply) {
+    throw new Error("เซิร์ฟเวอร์แชท 24 ชม. ไม่ได้ส่งข้อความตอบกลับ");
+  }
+  return reply;
 }
 
 async function generateReply(
@@ -449,7 +641,7 @@ async function generateReply(
   history: ChatTurn[],
   tone: ToneKey
 ): Promise<string> {
-  const safeHistory = Array.isArray(history)
+  const safeTurns = Array.isArray(history)
     ? history
         .filter(
           (h) =>
@@ -461,10 +653,46 @@ async function generateReply(
         .slice(-14)
     : [];
 
+  const cloudCfg = getCloudOpenSourceConfig();
+  const hasBackup = Boolean(cloudCfg || process.env.GEMINI_API_KEY);
+
+  // 1) Try active auto-registered worker (Colab). Clear it automatically if tunnel went offline.
+  if (activeWorker?.baseUrl) {
+    try {
+      return await callSelfHostedChat(`${activeWorker.baseUrl}/api/v1/chat`, message, safeTurns, tone);
+    } catch (err) {
+      if (isWorkerDeadError(err)) {
+        console.warn("Active Colab chat worker unreachable; clearing worker registration and failing over.");
+        clearActiveWorker();
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  // 2) Try static self-hosted URL (e.g. permanent Hugging Face Space). Fail over cleanly if dead & backup exists.
+  const staticEndpoints = getStaticSelfHostedEndpoints();
+  if (staticEndpoints.chatUrl) {
+    try {
+      return await callSelfHostedChat(staticEndpoints.chatUrl, message, safeTurns, tone);
+    } catch (err) {
+      if (!isWorkerDeadError(err) || !hasBackup) {
+        throw err;
+      }
+      console.warn("Static self-hosted chat URL unreachable; failing over to 24/7 cloud backend.");
+    }
+  }
+
+  // 3) 24/7 Phone-Free Open-Source Cloud LLM (Groq / OpenAI-compatible, zero Gemini).
+  if (cloudCfg) {
+    return await generateWithCloudOpenSource(message, safeTurns, tone);
+  }
+
+  // 4) Legacy Gemini fallback only if neither self-hosted nor Open-Source cloud is configured.
   const input =
-    safeHistory.length > 0
+    safeTurns.length > 0
       ? [
-          ...safeHistory.map((turn) =>
+          ...safeTurns.map((turn) =>
             turn.role === "user"
               ? {
                   type: "user_input" as const,
@@ -478,65 +706,6 @@ async function generateReply(
           { type: "user_input" as const, content: [{ type: "text" as const, text: message }] },
         ]
       : message;
-
-  // Route directly to self-hosted PuiFai GPU server (or any OpenAI-compatible /v1/chat/completions endpoint).
-  const { chatUrl } = getSelfHostedEndpoints();
-  if (chatUrl) {
-    const safeTurns = Array.isArray(history)
-      ? history
-          .filter(
-            (h) =>
-              h &&
-              (h.role === "user" || h.role === "assistant") &&
-              typeof h.content === "string" &&
-              h.content.trim()
-          )
-          .slice(-14)
-      : [];
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (SELF_HOSTED_API_KEY) {
-      headers.Authorization = `Bearer ${SELF_HOSTED_API_KEY}`;
-    }
-    const systemPrompt = buildSystemInstruction(tone);
-    const messagesPayload = [
-      { role: "system", content: systemPrompt },
-      ...safeTurns,
-      { role: "user", content: message },
-    ];
-    const isOpenAiEndpoint = /\/chat\/completions\/?$/i.test(chatUrl);
-    const payload = isOpenAiEndpoint
-      ? {
-          model: SELF_HOSTED_MODEL,
-          messages: messagesPayload,
-          temperature: 0.7,
-        }
-      : {
-          model: SELF_HOSTED_MODEL,
-          message,
-          history: safeTurns,
-          messages: messagesPayload,
-          tone,
-          systemPrompt,
-        };
-    const resp = await fetch(chatUrl, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-    });
-    if (!resp.ok) {
-      const errBody = await resp.text().catch(() => "");
-      throw new Error(`เซิร์ฟเวอร์โมเดลของปุยฝ้ายตอบกลับไม่สำเร็จ (HTTP ${resp.status}) ${errBody.slice(0, 160)}`);
-    }
-    const data = (await resp.json()) as {
-      reply?: string;
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    const reply = (data.reply || data.choices?.[0]?.message?.content || "").trim();
-    if (!reply) {
-      throw new Error("เซิร์ฟเวอร์โมเดลไม่ได้ส่งข้อความตอบกลับ");
-    }
-    return reply;
-  }
 
   const interaction = await withTransientRetry(() =>
     ai.interactions.create({
@@ -562,6 +731,70 @@ function detectAudioMimeType(buffer: Buffer): "audio/wav" | "audio/mpeg" {
   return "audio/mpeg";
 }
 
+async function callSelfHostedTts(ttsUrl: string, cleaned: string): Promise<Buffer> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (SELF_HOSTED_API_KEY) {
+    headers.Authorization = `Bearer ${SELF_HOSTED_API_KEY}`;
+  }
+  const resp = await fetchWithTimeout(
+    ttsUrl,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ text: cleaned, voice: FIXED_VOICE, language: "th-TH" }),
+    },
+    18_000
+  );
+  if (!resp.ok) {
+    const err = new Error(`เซิร์ฟเวอร์เสียงพูดตอบกลับไม่สำเร็จ (HTTP ${resp.status})`) as Error & {
+      status?: number;
+    };
+    err.status = resp.status;
+    throw err;
+  }
+  const contentType = resp.headers.get("content-type") || "";
+  if (contentType.includes("application/json")) {
+    const json = (await resp.json()) as { audioBase64?: string };
+    if (!json.audioBase64) throw new Error("เซิร์ฟเวอร์เสียงไม่ได้ส่งข้อมูลเสียงกลับมา");
+    return Buffer.from(json.audioBase64, "base64");
+  }
+  return Buffer.from(await resp.arrayBuffer());
+}
+
+async function synthesizeBuiltInNeuralTts(cleaned: string): Promise<Buffer> {
+  const runStream = async () => {
+    const communicate = new Communicate(cleaned, {
+      voice: "th-TH-PremwadeeNeural",
+      pitch: "+18Hz",
+      rate: "+6%",
+      connectionTimeout: 4500,
+    });
+    const chunks: Buffer[] = [];
+    for await (const chunk of communicate.stream()) {
+      if (chunk.type === "audio" && chunk.data) {
+        chunks.push(Buffer.isBuffer(chunk.data) ? chunk.data : Buffer.from(chunk.data));
+      }
+    }
+    const buf = Buffer.concat(chunks);
+    if (buf.length === 0) {
+      throw new Error("ไม่ได้รับข้อมูลเสียงจากเอนจินเสียงในตัว");
+    }
+    return buf;
+  };
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      runStream(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("Built-in neural TTS timeout")), 6500);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function synthesizeSpeechBuffer(
   text: string
 ): Promise<{ buffer: Buffer; cached: boolean; mimeType: "audio/wav" | "audio/mpeg" }> {
@@ -571,51 +804,71 @@ async function synthesizeSpeechBuffer(
   }
 
   // Serve from persistent SHA-256 audio disk cache first (instant replay, zero quota burn).
-  const { ttsUrl } = getSelfHostedEndpoints();
-  const cacheKey = sha256Hex(`${ttsUrl ? "self-v3" : FIXED_VOICE}:${cleaned}`);
-  const cachePath = path.join(TTS_CACHE_DIR, `${cacheKey}.wav`);
+  const cacheKey = sha256Hex(`puifai-v4:${cleaned}`);
+  const cachePath = path.join(TTS_CACHE_DIR, `${cacheKey}.audio`);
   if (fs.existsSync(cachePath)) {
     const buf = fs.readFileSync(cachePath);
     return { buffer: buf, cached: true, mimeType: detectAudioMimeType(buf) };
   }
 
-  // Route directly to self-hosted Thai TTS server when configured (unlimited!).
-  if (ttsUrl) {
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (SELF_HOSTED_API_KEY) {
-      headers.Authorization = `Bearer ${SELF_HOSTED_API_KEY}`;
-    }
-    const resp = await fetch(ttsUrl, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ text: cleaned, voice: FIXED_VOICE, language: "th-TH" }),
-    });
-    if (!resp.ok) {
-      throw new Error(`เซิร์ฟเวอร์เสียงพูดตอบกลับไม่สำเร็จ (HTTP ${resp.status})`);
-    }
-    const contentType = resp.headers.get("content-type") || "";
-    let buffer: Buffer;
-    if (contentType.includes("application/json")) {
-      const json = (await resp.json()) as { audioBase64?: string };
-      if (!json.audioBase64) throw new Error("เซิร์ฟเวอร์เสียงไม่ได้ส่งข้อมูลเสียงกลับมา");
-      buffer = Buffer.from(json.audioBase64, "base64");
-    } else {
-      buffer = Buffer.from(await resp.arrayBuffer());
-    }
+  const saveCache = (buffer: Buffer) => {
     try {
       fs.writeFileSync(cachePath, buffer);
     } catch {
       // Non-fatal cache write failure
     }
-    return { buffer, cached: false, mimeType: detectAudioMimeType(buffer) };
+  };
+
+  // 1) Try active Colab worker first; automatically clear and fail over if tunnel went offline.
+  if (activeWorker?.baseUrl) {
+    try {
+      const buffer = await callSelfHostedTts(`${activeWorker.baseUrl}/api/v1/tts`, cleaned);
+      saveCache(buffer);
+      return { buffer, cached: false, mimeType: detectAudioMimeType(buffer) };
+    } catch (err) {
+      if (isWorkerDeadError(err)) {
+        console.warn("Active Colab TTS worker unreachable; clearing registration and failing over.");
+        clearActiveWorker();
+      } else {
+        throw err;
+      }
+    }
   }
 
+  // 2) Try static self-hosted TTS (e.g. permanent HF Space VITS/Neural). Fail over cleanly if unreachable.
+  const staticEndpoints = getStaticSelfHostedEndpoints();
+  if (staticEndpoints.ttsUrl) {
+    try {
+      const buffer = await callSelfHostedTts(staticEndpoints.ttsUrl, cleaned);
+      saveCache(buffer);
+      return { buffer, cached: false, mimeType: detectAudioMimeType(buffer) };
+    } catch (err) {
+      if (!isWorkerDeadError(err)) {
+        throw err;
+      }
+      console.warn("Static self-hosted TTS unreachable; failing over to built-in 24/7 Neural voice.");
+    }
+  }
+
+  // 3) 24/7 Built-in Bright Thai Neural Voice directly on Render (zero Colab, zero phone, zero Gemini).
+  try {
+    const buffer = await synthesizeBuiltInNeuralTts(cleaned);
+    saveCache(buffer);
+    return { buffer, cached: false, mimeType: detectAudioMimeType(buffer) };
+  } catch (builtinErr) {
+    if (!process.env.GEMINI_API_KEY) {
+      throw builtinErr;
+    }
+    console.warn("Built-in Neural TTS failed; trying Gemini fallback.", builtinErr);
+  }
+
+  // 4) Last-resort Gemini TTS fallback only when GEMINI_API_KEY is explicitly configured.
   const availableModels = TTS_MODELS.filter(
     (m) => Date.now() >= (ttsModelCooldowns.get(m) ?? 0)
   );
   if (availableModels.length === 0) {
     const err = new Error(
-      "โควตาสร้างเสียงรายวันเต็มชั่วคราว ระบบสลับไปใช้เสียงสำรองในเครื่องให้แล้วค่ะ"
+      "โควตาสร้างเสียงรายวันเต็มชั่วคราว กรุณาลองใหม่อีกครั้งนะคะ"
     ) as Error & { status?: number };
     err.status = 429;
     throw err;
@@ -682,22 +935,22 @@ async function synthesizeSpeechBuffer(
     throw new Error("ไม่สามารถสร้างเสียงพูดได้ในขณะนี้");
   }
   const buffer = Buffer.from(audio.data, "base64");
-  try {
-    fs.writeFileSync(cachePath, buffer);
-  } catch {
-    // Non-fatal cache write failure
-  }
+  saveCache(buffer);
   return { buffer, cached: false, mimeType: detectAudioMimeType(buffer) };
 }
 
-async function transcribeAudio(audioBase64: string, mimeType: string): Promise<string> {
-  const { sttUrl } = getSelfHostedEndpoints();
-  if (sttUrl) {
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (SELF_HOSTED_API_KEY) {
-      headers.Authorization = `Bearer ${SELF_HOSTED_API_KEY}`;
-    }
-    const resp = await fetch(sttUrl, {
+async function callSelfHostedStt(
+  sttUrl: string,
+  audioBase64: string,
+  mimeType: string
+): Promise<string> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (SELF_HOSTED_API_KEY) {
+    headers.Authorization = `Bearer ${SELF_HOSTED_API_KEY}`;
+  }
+  const resp = await fetchWithTimeout(
+    sttUrl,
+    {
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -705,14 +958,110 @@ async function transcribeAudio(audioBase64: string, mimeType: string): Promise<s
         mimeType: normalizeMimeType(mimeType),
         language: "th",
       }),
-    });
-    if (!resp.ok) {
-      throw new Error(`เซิร์ฟเวอร์ถอดเสียงตอบกลับไม่สำเร็จ (HTTP ${resp.status})`);
+    },
+    22_000
+  );
+  if (!resp.ok) {
+    const err = new Error(`เซิร์ฟเวอร์ถอดเสียงตอบกลับไม่สำเร็จ (HTTP ${resp.status})`) as Error & {
+      status?: number;
+    };
+    err.status = resp.status;
+    throw err;
+  }
+  const data = (await resp.json()) as { transcript?: string; text?: string };
+  return (data.transcript || data.text || "").trim();
+}
+
+async function transcribeWithGroqWhisper(
+  sttUrl: string,
+  apiKey: string,
+  model: string,
+  audioBase64: string,
+  mimeType: string
+): Promise<string> {
+  const normalized = normalizeMimeType(mimeType);
+  const ext = normalized.includes("mp4")
+    ? "mp4"
+    : normalized.includes("wav")
+      ? "wav"
+      : normalized.includes("ogg")
+        ? "ogg"
+        : normalized.includes("mpeg") || normalized.includes("mp3")
+          ? "mp3"
+          : "webm";
+  const buffer = Buffer.from(audioBase64, "base64");
+  const form = new FormData();
+  form.append("file", new Blob([buffer], { type: normalized }), `voice.${ext}`);
+  form.append("model", model);
+  form.append("language", "th");
+  form.append("response_format", "json");
+
+  const resp = await fetchWithTimeout(
+    sttUrl,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: form,
+    },
+    22_000
+  );
+  if (!resp.ok) {
+    const errBody = await resp.text().catch(() => "");
+    const err = new Error(
+      `เซิร์ฟเวอร์ถอดเสียง 24 ชม. ตอบกลับไม่สำเร็จ (HTTP ${resp.status}) ${errBody.slice(0, 140)}`
+    ) as Error & { status?: number };
+    err.status = resp.status;
+    throw err;
+  }
+  const data = (await resp.json()) as { text?: string };
+  return (data.text || "").trim();
+}
+
+async function transcribeAudio(audioBase64: string, mimeType: string): Promise<string> {
+  const cloudCfg = getCloudOpenSourceConfig();
+  const hasBackup = Boolean((cloudCfg && cloudCfg.sttUrl) || process.env.GEMINI_API_KEY);
+
+  // 1) Try active auto-registered Colab worker; clear and fail over automatically if dead.
+  if (activeWorker?.baseUrl) {
+    try {
+      return await callSelfHostedStt(`${activeWorker.baseUrl}/api/v1/stt`, audioBase64, mimeType);
+    } catch (err) {
+      if (isWorkerDeadError(err)) {
+        console.warn("Active Colab STT worker unreachable; clearing registration and failing over.");
+        clearActiveWorker();
+      } else {
+        throw err;
+      }
     }
-    const data = (await resp.json()) as { transcript?: string; text?: string };
-    return (data.transcript || data.text || "").trim();
   }
 
+  // 2) Try static self-hosted STT URL (e.g. permanent HF Space Whisper).
+  const staticEndpoints = getStaticSelfHostedEndpoints();
+  if (staticEndpoints.sttUrl) {
+    try {
+      return await callSelfHostedStt(staticEndpoints.sttUrl, audioBase64, mimeType);
+    } catch (err) {
+      if (!isWorkerDeadError(err) || !hasBackup) {
+        throw err;
+      }
+      console.warn("Static self-hosted STT unreachable; failing over to 24/7 cloud Whisper.");
+    }
+  }
+
+  // 3) 24/7 Phone-Free Groq Whisper Large v3 Turbo (zero Gemini).
+  if (cloudCfg?.sttUrl) {
+    return await transcribeWithGroqWhisper(
+      cloudCfg.sttUrl,
+      cloudCfg.apiKey,
+      cloudCfg.sttModel,
+      audioBase64,
+      mimeType
+    );
+  }
+
+  // 4) Legacy Gemini STT fallback only if nothing else is configured.
   const interaction = await audioAi.interactions.create({
     model: TRANSCRIBE_MODEL,
     input: [
@@ -828,33 +1177,44 @@ async function evaluateResponseWithAiJudge(
 
   let rawJson = "{}";
   const { chatUrl } = getSelfHostedEndpoints();
-  if (chatUrl && !process.env.GEMINI_API_KEY) {
+  const cloudCfg = getCloudOpenSourceConfig();
+  if (chatUrl || cloudCfg) {
+    const targetUrl = chatUrl || cloudCfg!.chatUrl;
+    const targetKey = chatUrl ? SELF_HOSTED_API_KEY : cloudCfg!.apiKey;
+    const targetModel = chatUrl ? SELF_HOSTED_MODEL : cloudCfg!.chatModel;
     const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (SELF_HOSTED_API_KEY) {
-      headers.Authorization = `Bearer ${SELF_HOSTED_API_KEY}`;
+    if (targetKey) {
+      headers.Authorization = `Bearer ${targetKey}`;
     }
     const judgeMessages = [
       { role: "system", content: "ตอบเป็น JSON เท่านั้น: {\"status\":\"pass\"|\"warn\"|\"fail\",\"score\":0..100,\"reason\":\"...\"}" },
       { role: "user", content: judgePrompt },
     ];
-    const resp = await fetch(chatUrl, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        model: SELF_HOSTED_MODEL,
-        message: judgePrompt,
-        messages: judgeMessages,
-        temperature: 0.1,
-      }),
-    });
-    if (resp.ok) {
-      const data = (await resp.json()) as {
-        reply?: string;
-        choices?: Array<{ message?: { content?: string } }>;
-      };
-      const text = (data.reply || data.choices?.[0]?.message?.content || "").trim();
-      const match = text.match(/\{[\s\S]*\}/);
-      if (match) rawJson = match[0];
+    try {
+      const resp = await fetchWithTimeout(
+        targetUrl,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify(
+            chatUrl && !/\/chat\/completions\/?$/i.test(chatUrl)
+              ? { model: targetModel, message: judgePrompt, messages: judgeMessages, temperature: 0.1 }
+              : { model: targetModel, messages: judgeMessages, temperature: 0.1 }
+          ),
+        },
+        20_000
+      );
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          reply?: string;
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        const text = (data.reply || data.choices?.[0]?.message?.content || "").trim();
+        const match = text.match(/\{[\s\S]*\}/);
+        if (match) rawJson = match[0];
+      }
+    } catch {
+      // Fall through to default parsed fallback if judge fails
     }
   } else {
     const judgeInteraction = await ai.interactions.create({
@@ -923,15 +1283,25 @@ app.use(express.json({ limit: "25mb" }));
 
 app.get("/api/health", (_req, res) => {
   const endpoints = getSelfHostedEndpoints();
+  const cloudCfg = getCloudOpenSourceConfig();
   res.json({
     ok: true,
     service: MODEL_NAME,
     uptimeSec: Math.floor(process.uptime()),
-    chatBackend: endpoints.chatUrl ? "self_hosted" : "cloud_fallback",
-    ttsBackend: endpoints.ttsUrl ? "self_hosted" : "cloud_fallback",
-    sttBackend: endpoints.sttUrl ? "self_hosted" : "cloud_fallback",
+    chatBackend: endpoints.chatUrl
+      ? "self_hosted"
+      : cloudCfg
+        ? "cloud_opensource"
+        : "cloud_fallback",
+    ttsBackend: endpoints.ttsUrl ? "self_hosted" : "builtin_neural",
+    sttBackend: endpoints.sttUrl
+      ? "self_hosted"
+      : cloudCfg?.sttUrl
+        ? "cloud_opensource"
+        : "cloud_fallback",
     workerSource: endpoints.source,
     workerConnectedAt: endpoints.updatedAt,
+    cloudOpenSourceModel: cloudCfg?.chatModel || null,
   });
 });
 
@@ -996,13 +1366,7 @@ app.post("/api/tts", async (req, res) => {
     });
   } catch (err) {
     const { status, message } = extractApiError(err);
-    const { ttsUrl } = getSelfHostedEndpoints();
-    const code =
-      !ttsUrl && !process.env.GEMINI_API_KEY
-        ? "tts_unavailable"
-        : status === 429
-          ? "tts_quota_exceeded"
-          : "tts_error";
+    const code = status === 429 ? "tts_quota_exceeded" : "tts_error";
     res.status(status).json({ error: message, code });
   }
 });
@@ -1076,6 +1440,7 @@ app.post("/api/v1/internal/register-worker", async (req, res) => {
 app.get("/api/v1/status", (_req, res) => {
   const now = Date.now();
   const endpoints = getSelfHostedEndpoints();
+  const cloudCfg = getCloudOpenSourceConfig();
   const minCooldownUntil = Math.min(
     ...TTS_MODELS.map((m) => ttsModelCooldowns.get(m) ?? 0)
   );
@@ -1083,12 +1448,23 @@ app.get("/api/v1/status", (_req, res) => {
     minCooldownUntil > now ? Math.ceil((minCooldownUntil - now) / 1000) : 0;
   res.json({
     model: MODEL_NAME,
-    chatBackend: endpoints.chatUrl ? "self_hosted" : "cloud_fallback",
-    ttsBackend: endpoints.ttsUrl ? "self_hosted" : "cloud_fallback",
-    sttBackend: endpoints.sttUrl ? "self_hosted" : "cloud_fallback",
+    chatBackend: endpoints.chatUrl
+      ? "self_hosted"
+      : cloudCfg
+        ? "cloud_opensource"
+        : "cloud_fallback",
+    ttsBackend: endpoints.ttsUrl ? "self_hosted" : "builtin_neural",
+    sttBackend: endpoints.sttUrl
+      ? "self_hosted"
+      : cloudCfg?.sttUrl
+        ? "cloud_opensource"
+        : "cloud_fallback",
     selfHostedChatConfigured: Boolean(endpoints.chatUrl),
     selfHostedTtsConfigured: Boolean(endpoints.ttsUrl),
     selfHostedSttConfigured: Boolean(endpoints.sttUrl),
+    cloudOpenSourceConfigured: Boolean(cloudCfg),
+    cloudOpenSourceModel: cloudCfg?.chatModel || null,
+    builtinTtsAvailable: true,
     workerSource: endpoints.source,
     workerConnectedAt: endpoints.updatedAt,
     ttsCooldownActive: cooldownRemainingSec > 0,
@@ -1099,6 +1475,7 @@ app.get("/api/v1/status", (_req, res) => {
 
 app.get("/api/v1/models", (_req, res) => {
   const endpoints = getSelfHostedEndpoints();
+  const cloudCfg = getCloudOpenSourceConfig();
   res.json({
     object: "list",
     data: [
@@ -1106,7 +1483,11 @@ app.get("/api/v1/models", (_req, res) => {
         id: MODEL_NAME,
         object: "model",
         status: "available",
-        backend: endpoints.chatUrl ? "self_hosted" : "cloud_fallback",
+        backend: endpoints.chatUrl
+          ? "self_hosted"
+          : cloudCfg
+            ? "cloud_opensource"
+            : "cloud_fallback",
         capabilities: ["chat", "coding", "html-preview", "voice-zephyr"],
       },
       {

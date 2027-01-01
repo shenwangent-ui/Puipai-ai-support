@@ -496,31 +496,38 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, VitsModel
 
 BASE_MODEL = os.environ.get("PUIFAI_BASE_MODEL", "Qwen/Qwen2.5-7B-Instruct")
+ENABLE_LLM = os.environ.get("PUIFAI_ENABLE_LLM", "1").strip().lower() not in ("0", "false", "no")
 TTS_GPU_MODEL = os.environ.get("PUIFAI_TTS_GPU_MODEL", "VIZINTZOR/MMS-TTS-THAI-FEMALEV2")
 TTS_ENGINE = os.environ.get("PUIFAI_TTS_ENGINE", "auto").strip().lower()
+WHISPER_SIZE = os.environ.get("PUIFAI_WHISPER_SIZE", "small").strip() or "small"
 LORA_PATH = os.environ.get("PUIFAI_MODEL_PATH", "./puifai-cheer-lora")
 INTERNAL_API_KEY = os.environ.get("PUIFAI_SELF_HOSTED_API_KEY", "").strip()
 
-app = FastAPI(title="PuiFai Self-Hosted GPU Server")
+app = FastAPI(title="PuiFai Self-Hosted Server")
 
-tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL, trust_remote_code=True)
-bnb_config = (
-    BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.float16)
-    if torch.cuda.is_available()
-    else None
-)
-base_model = AutoModelForCausalLM.from_pretrained(
-    BASE_MODEL,
-    quantization_config=bnb_config,
-    dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
-    device_map="auto",
-    trust_remote_code=True,
-)
-if os.path.exists(os.path.join(LORA_PATH, "adapter_config.json")):
-    model = PeftModel.from_pretrained(base_model, LORA_PATH)
+tokenizer = None
+model = None
+if ENABLE_LLM:
+    tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL, trust_remote_code=True)
+    bnb_config = (
+        BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.float16)
+        if torch.cuda.is_available()
+        else None
+    )
+    base_model = AutoModelForCausalLM.from_pretrained(
+        BASE_MODEL,
+        quantization_config=bnb_config,
+        dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+        device_map="auto" if torch.cuda.is_available() else None,
+        trust_remote_code=True,
+    )
+    if os.path.exists(os.path.join(LORA_PATH, "adapter_config.json")):
+        model = PeftModel.from_pretrained(base_model, LORA_PATH)
+    else:
+        model = base_model
+    model.eval()
 else:
-    model = base_model
-model.eval()
+    print("PUIFAI_ENABLE_LLM=0: Running in lightweight 24/7 Voice (TTS) + Whisper (STT) mode.")
 
 tts_tokenizer = None
 tts_model = None
@@ -531,9 +538,9 @@ try:
         tts_model = tts_model.to("cuda")
     tts_model.eval()
 except Exception as tts_load_err:
-    print(f"Warning: Local GPU TTS failed to preload: {tts_load_err}")
+    print(f"Warning: Local VITS TTS failed to preload: {tts_load_err}")
 
-whisper = WhisperModel("small", device="cpu", compute_type="int8")
+whisper = WhisperModel(WHISPER_SIZE, device="cpu", compute_type="int8")
 
 THAI_DIGITS = ["ศูนย์", "หนึ่ง", "สอง", "สาม", "สี่", "ห้า", "หก", "เจ็ด", "แปด", "เก้า"]
 TECH_WORD_MAP = {
@@ -676,7 +683,8 @@ class SttPayload(BaseModel):
 def health():
     return {
         "ok": True,
-        "model": BASE_MODEL,
+        "model": BASE_MODEL if model is not None else "voice-only",
+        "llmEnabled": model is not None,
         "ttsGpuModel": TTS_GPU_MODEL if tts_model is not None else None,
         "loraLoaded": os.path.exists(os.path.join(LORA_PATH, "adapter_config.json")),
     }
@@ -685,6 +693,8 @@ def health():
 @app.post("/api/v1/chat")
 def chat_endpoint(payload: ChatPayload, authorization: str | None = Header(default=None)):
     verify_key(authorization)
+    if model is None or tokenizer is None:
+        raise HTTPException(status_code=503, detail="LLM disabled on this voice-only Space (PUIFAI_ENABLE_LLM=0)")
     if payload.messages:
         messages = [{"role": m.role, "content": m.content} for m in payload.messages]
     else:
@@ -806,15 +816,46 @@ pydantic>=2.10.0
 `,
   },
   {
-    filename: "TRAIN_GUIDE_TH.md",
-    label: "คู่มือรันบน Google Colab + เทรน .jsonl + เชื่อม Render",
-    content: `# คู่มือใช้โมเดลโอเพนซอร์สบน Google Colab (ตัด Gemini ออก 100%)
+    filename: "Dockerfile",
+    label: "Dockerfile สำหรับขึ้น Hugging Face Spaces ฟรี 24 ชม. (ไม่ต้องเปิดมือถือค้าง!)",
+    content: `FROM python:3.11-slim
 
-## วิธีที่เร็วที่สุด (ตั้งคีย์บน Render ครั้งเดียวจบ — รัน Colab แล้วเชื่อมให้อัตโนมัติ)
-1. ใน **Render > Environment** ตั้งค่า \`PUIFAI_SELF_HOSTED_API_KEY=pf_live_COLAB_SECRET_KEY\` แค่ครั้งเดียว (ไม่ต้องใส่ลิงก์ URL ซ้ำแล้ว)
-2. เปิด https://colab.research.google.com แล้วเลือก **Runtime > Change runtime type > T4 GPU**
-3. วางโค้ดจากไฟล์ \`colab_puifai_launcher.py\` ลงในช่องเดียวแล้วกด **Run (▶)**
-4. รอโหลดโมเดล ~2–3 นาที สคริปต์จะเชื่อมลิงก์เข้า Render ให้อัตโนมัติ พร้อมใช้งานทันทีโดยไม่ต้องแก้ Render Env อีกเลยค่ะ
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY train_requirements.txt .
+RUN pip install --no-cache-dir -r train_requirements.txt
+
+COPY serve_puifai_api.py .
+
+ENV PUIFAI_ENABLE_LLM=0
+ENV PUIFAI_TTS_ENGINE=auto
+ENV PUIFAI_WHISPER_SIZE=small
+ENV HF_HOME=/tmp/hf-cache
+
+EXPOSE 7860
+CMD ["uvicorn", "serve_puifai_api:app", "--host", "0.0.0.0", "--port", "7860"]
+`,
+  },
+  {
+    filename: "TRAIN_GUIDE_TH.md",
+    label: "คู่มือเปิดระบบ 24 ชม. (ไม่ต้องเปิดมือถือ) + Hugging Face + Google Colab",
+    content: `# คู่มือเปิดน้องปุยฝ้าย 24 ชั่วโมง (ไม่ต้องเปิดจอมือถือค้าง และไม่ใช้ Gemini)
+
+## วิธีที่ 1: เร็วที่สุด 1 บรรทัด (Groq ฟรี + เสียงในตัว Render 24 ชม.)
+1. ขอ API Key ฟรีจาก **https://console.groq.com/keys**
+2. ใน **Render > Environment** เพิ่ม \`GROQ_API_KEY=gsk_...\` แล้วบันทึก (ลบ \`PUIFAI_SELF_HOSTED_URL\` เก่าที่เป็น \`.trycloudflare.com\` ออกถ้ามี)
+3. ใช้งานได้ 24 ชม. แม้ปิดจอมือถือ (แชทด้วย Llama 3.3 70B + ถอดเสียง Whisper Large v3 + เสียงหญิงไทย Neural ในตัว Render)
+
+## วิธีที่ 2: โฮสต์เสียงสังเคราะห์ VITS + Whisper เอง 24 ชม. (Hugging Face Spaces ฟรี)
+1. สร้าง Space แบบ **Docker** (ฟรี CPU 16GB RAM) บน Hugging Face Spaces
+2. อัปโหลด \`Dockerfile\`, \`serve_puifai_api.py\`, \`train_requirements.txt\` จากชุดไฟล์นี้
+3. ตั้งค่า Secrets ใน Space: \`PUIFAI_SELF_HOSTED_API_KEY=pf_live_COLAB_SECRET_KEY\`
+4. นำลิงก์ถาวร \`https://<user>-<space>.hf.space/api/v1/tts\` และ \`/stt\` ไปใส่ใน Render Env (คู่กับ \`GROQ_API_KEY\`)
+
+## วิธีที่ 3: เสริมโมเดล LoRA บน Google Colab T4 (เปิดเฉพาะตอนอยากใช้โมเดลตัวเอง)
+1. ตั้ง \`PUIFAI_SELF_HOSTED_API_KEY=pf_live_COLAB_SECRET_KEY\` ใน Render ครั้งเดียว
+2. รัน \`colab_puifai_launcher.py\` ใน Colab เมื่อเปิดใช้งาน — และเมื่อปิด Colab/พักมือถือ Render จะสลับกลับโหมด 24 ชม. ให้อัตโนมัติทันทีค่ะ
 
 ## เมื่ออยากปรับนิสัยเฉพาะตัวเพิ่ม (Fine-tune ด้วย .jsonl)
 1. กด **ส่งออก .jsonl** จากหน้าตั้งค่า/ผู้พัฒนา อัปโหลดไฟล์ \`puifai-training.jsonl\` เข้า Colab

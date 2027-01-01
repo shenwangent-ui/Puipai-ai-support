@@ -78,6 +78,8 @@ export function DevToolsView({
     sttBackend: string;
     workerSource?: string;
     workerConnectedAt?: number | null;
+    cloudOpenSourceConfigured?: boolean;
+    cloudOpenSourceModel?: string | null;
     ttsCooldownActive: boolean;
     codingDailyLimit: number;
   } | null>(null);
@@ -282,18 +284,20 @@ export function DevToolsView({
               <p className="text-sm font-medium text-[#1E293B] mt-0.5">
                 {gatewayStatus?.chatBackend === "self_hosted"
                   ? "เซิร์ฟเวอร์ของตัวเอง"
-                  : "ระบบคลาวด์สำรอง"}
+                  : gatewayStatus?.chatBackend === "cloud_opensource"
+                    ? `โอเพนซอร์ส 24 ชม. (${gatewayStatus.cloudOpenSourceModel || "Llama 3.3"})`
+                    : "ระบบคลาวด์สำรอง"}
               </p>
-              <p className="font-mono text-[11px] text-[#94A3B8] mt-0.5">PUIFAI_SELF_HOSTED_URL</p>
+              <p className="font-mono text-[11px] text-[#94A3B8] mt-0.5">
+                {gatewayStatus?.chatBackend === "cloud_opensource" ? "GROQ_API_KEY" : "PUIFAI_SELF_HOSTED_URL"}
+              </p>
             </div>
             <div>
               <p className="text-[#64748B]">เอนจินเสียงพูด (TTS)</p>
               <p className="text-sm font-medium text-[#1E293B] mt-0.5">
                 {gatewayStatus?.ttsBackend === "self_hosted"
                   ? "เซิร์ฟเวอร์ของตัวเอง"
-                  : gatewayStatus?.ttsCooldownActive
-                    ? "โควตาคลาวด์เต็ม (ใช้เสียงในเครื่อง)"
-                    : "ระบบคลาวด์สำรอง"}
+                  : "เสียงหญิงไทย Neural ในตัว Render (24 ชม.)"}
               </p>
               <p className="font-mono text-[11px] text-[#94A3B8] mt-0.5">PUIFAI_SELF_HOSTED_TTS_URL</p>
             </div>
@@ -302,7 +306,9 @@ export function DevToolsView({
               <p className="text-sm font-medium text-[#1E293B] mt-0.5">
                 {gatewayStatus?.sttBackend === "self_hosted"
                   ? "เซิร์ฟเวอร์ของตัวเอง"
-                  : "ระบบคลาวด์สำรอง"}
+                  : gatewayStatus?.sttBackend === "cloud_opensource"
+                    ? "Whisper Large v3 (24 ชม.)"
+                    : "ระบบคลาวด์สำรอง"}
               </p>
               <p className="font-mono text-[11px] text-[#94A3B8] mt-0.5">PUIFAI_SELF_HOSTED_STT_URL</p>
             </div>
@@ -310,26 +316,28 @@ export function DevToolsView({
 
           <p className="text-xs text-[#64748B] leading-relaxed">
             {gatewayStatus?.workerSource === "auto_registered" && gatewayStatus.workerConnectedAt
-              ? `เชื่อมต่อจากเครื่อง Colab อัตโนมัติแล้ว (อัปเดตล่าสุด ${new Date(gatewayStatus.workerConnectedAt).toLocaleTimeString("th-TH")}) — ไม่ต้องก๊อป Env ลง Render ซ้ำแล้วค่ะ`
-              : "ตั้งค่า PUIFAI_SELF_HOSTED_API_KEY ใน Render แค่ครั้งเดียว หลังจากนั้นกดรัน Colab ระบบจะส่งลิงก์มาเชื่อมต่อให้เว็บนี้อัตโนมัติทุกครั้งโดยไม่ต้องแก้ Render Environment อีกเลยค่ะ"}
+              ? `เชื่อมต่อจากเครื่อง Colab อัตโนมัติแล้ว (อัปเดตล่าสุด ${new Date(gatewayStatus.workerConnectedAt).toLocaleTimeString("th-TH")}) — หากปิด Colab ระบบจะสลับกลับโหมด 24 ชม. ให้อัตโนมัติค่ะ`
+              : gatewayStatus?.cloudOpenSourceConfigured || gatewayStatus?.chatBackend === "cloud_opensource"
+                ? "กำลังทำงานในโหมด 24 ชั่วโมง (ไม่ใช้ Gemini และไม่ต้องเปิดจอมือถือค้างค่ะ)"
+                : "เพิ่ม GROQ_API_KEY ใน Render เพียงครั้งเดียว เพื่อเปิดแชท+ถอดเสียงโอเพนซอร์ส 24 ชม. คู่กับเสียง Neural ในตัว Render โดยไม่ต้องเปิด Colab ค้างค่ะ"}
           </p>
 
           <div className="rounded-2xl border border-[#E2E8F0] bg-[#F8FAFC] p-4 sm:p-5 space-y-2.5">
             <h2 className="text-sm font-medium text-[#1E293B]">
-              ขั้นตอนขึ้นระบบจริงบน Render (ตั้งครั้งเดียวจบ)
+              เปิดระบบ 24 ชั่วโมงบน Render (ไม่ต้องเปิดจอมือถือค้าง &amp; ไม่ใช้ Gemini)
             </h2>
             <ol className="text-xs text-[#475569] space-y-1.5 list-decimal pl-4 leading-relaxed">
               <li>
-                ตั้งค่า <span className="font-mono text-[#1E293B]">PUIFAI_SELF_HOSTED_API_KEY=pf_live_COLAB_SECRET_KEY</span> ใน Render &gt; Environment แค่ครั้งเดียว (ไม่ต้องคอยเปลี่ยนลิงก์อีกต่อไป)
+                <strong>ง่ายที่สุด (ตั้งค่าครั้งเดียว):</strong> ขอคีย์ฟรีที่ Groq Console แล้วเพิ่ม <span className="font-mono text-[#1E293B]">GROQ_API_KEY=gsk_...</span> ใน Render &gt; Environment (แชท Llama 3.3 + ถอดเสียง Whisper + เสียงหญิงไทยในตัว Render ทำงาน 24 ชม.)
+              </li>
+              <li>
+                หากมี <span className="font-mono text-[#1E293B]">PUIFAI_SELF_HOSTED_URL</span> ของเก่าที่เป็นลิงก์ <span className="font-mono">.trycloudflare.com</span> ค้างอยู่ ให้ลบออก (หรือเปลี่ยนเป็นลิงก์ Hugging Face Space ถาวร)
               </li>
               <li>
                 เปิด Render ผ่าน <span className="font-mono">render.yaml</span> และเพิ่มโดเมนจริงใน Firebase Authorized domains เมื่อผูกโดเมนแล้ว
               </li>
               <li>
-                ช่องเชื่อมระบบล็อกอินเดิมของพี่ยังรอรับอยู่ พร้อมสลับแทนปุ่ม Google ชั่วคราวเมื่อพี่ส่งรายละเอียด API/OAuth มา
-              </li>
-              <li>
-                ทุกครั้งที่กดรันโค้ดใน Colab แท็บ <span className="font-medium text-[#1E293B]">เทรนโมเดล</span> Colab จะลงทะเบียนตัวเองเข้า Render ให้อัตโนมัติภายใน ~2 นาทีค่ะ
+                หากตั้งค่า <span className="font-mono text-[#1E293B]">PUIFAI_SELF_HOSTED_API_KEY</span> ไว้ด้วย เวลาอยากรันโมเดล LoRA บน Colab ก็กดรันเพิ่มได้ และพอปิดเครื่อง Render จะสลับกลับโหมด 24 ชม. เองค่ะ
               </li>
             </ol>
           </div>
