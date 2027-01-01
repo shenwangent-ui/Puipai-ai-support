@@ -26,8 +26,9 @@ os.environ["PUIFAI_BASE_MODEL"] = "Qwen/Qwen2.5-7B-Instruct"  # 4-bit ใช้ 
 
 # เขียนไฟล์เซิร์ฟเวอร์ serve_puifai_api.py (ตัด Gemini ออก 100%: ใช้ Qwen 7B + edge-tts/gTTS + Whisper)
 with open("serve_puifai_api.py", "w", encoding="utf-8") as f:
-    f.write('''import base64, io, os, subprocess, tempfile
+    f.write('''import base64, io, os, subprocess, tempfile, wave
 import edge_tts
+import numpy as np
 from gtts import gTTS
 from fastapi import FastAPI, Header, HTTPException
 from faster_whisper import WhisperModel
@@ -148,10 +149,15 @@ def stt_endpoint(payload: SttPayload, authorization: str | None = Header(default
         with open(in_path, "wb") as f:
             f.write(raw)
         subprocess.run(
-            ["ffmpeg", "-y", "-i", in_path, "-ar", "16000", "-ac", "1", wav_path],
+            ["ffmpeg", "-y", "-i", in_path, "-ar", "16000", "-ac", "1", "-f", "wav", wav_path],
             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
-        segments, _ = whisper.transcribe(wav_path, language="th", vad_filter=True)
+        with wave.open(wav_path, "rb") as wf:
+            pcm = wf.readframes(wf.getnframes())
+        audio_np = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        if audio_np.size == 0:
+            return {"transcript": ""}
+        segments, _ = whisper.transcribe(audio_np, language="th", vad_filter=False)
         text = "".join(s.text for s in segments).strip()
         return {"transcript": text}
     except Exception as err:
@@ -296,7 +302,9 @@ import io
 import os
 import subprocess
 import tempfile
+import wave
 import edge_tts
+import numpy as np
 from gtts import gTTS
 from fastapi import FastAPI, Header, HTTPException
 from faster_whisper import WhisperModel
@@ -443,12 +451,17 @@ def stt_endpoint(payload: SttPayload, authorization: str | None = Header(default
         with open(in_path, "wb") as f:
             f.write(raw)
         subprocess.run(
-            ["ffmpeg", "-y", "-i", in_path, "-ar", "16000", "-ac", "1", wav_path],
+            ["ffmpeg", "-y", "-i", in_path, "-ar", "16000", "-ac", "1", "-f", "wav", wav_path],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        segments, _ = whisper.transcribe(wav_path, language="th", vad_filter=True)
+        with wave.open(wav_path, "rb") as wf:
+            pcm = wf.readframes(wf.getnframes())
+        audio_np = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        if audio_np.size == 0:
+            return {"transcript": ""}
+        segments, _ = whisper.transcribe(audio_np, language="th", vad_filter=False)
         text = "".join(s.text for s in segments).strip()
         return {"transcript": text}
     except Exception as err:
