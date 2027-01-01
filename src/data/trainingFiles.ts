@@ -24,9 +24,9 @@ time.sleep(1)
 os.environ["PUIFAI_SELF_HOSTED_API_KEY"] = "pf_live_COLAB_SECRET_KEY"
 os.environ["PUIFAI_BASE_MODEL"] = "Qwen/Qwen2.5-7B-Instruct"  # 4-bit ใช้ ~5.5GB VRAM รันลื่นบน T4 15GB และภาษาไทยเก่งกว่า 3B มาก
 
-# เขียนไฟล์เซิร์ฟเวอร์ serve_puifai_api.py (ตัด Gemini ออก 100%: ใช้ Qwen 7B + edge-tts/gTTS + faster-whisper)
+# เขียนไฟล์เซิร์ฟเวอร์ serve_puifai_api.py (ตัด Gemini ออก 100%: ใช้ Qwen 7B + edge-tts/gTTS + Whisper)
 with open("serve_puifai_api.py", "w", encoding="utf-8") as f:
-    f.write('''import base64, io, os, tempfile
+    f.write('''import base64, io, os, subprocess, tempfile
 import edge_tts
 from gtts import gTTS
 from fastapi import FastAPI, Header, HTTPException
@@ -59,8 +59,8 @@ else:
     model = base_model
 model.eval()
 
-print("Loading Whisper STT model ...")
-whisper = WhisperModel("small", device="cuda" if torch.cuda.is_available() else "cpu", compute_type="float16" if torch.cuda.is_available() else "int8")
+print("Loading Whisper STT model (CPU int8, zero cuDNN issues) ...")
+whisper = WhisperModel("small", device="cpu", compute_type="int8")
 
 def verify_key(authorization: str | None):
     if not INTERNAL_API_KEY:
@@ -109,7 +109,7 @@ def chat_endpoint(payload: ChatPayload, authorization: str | None = Header(defau
     prompt = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
     inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
     with torch.no_grad():
-        out = model.generate(**inputs, max_new_tokens=900, temperature=0.7, do_sample=True)
+        out = model.generate(**inputs, max_new_tokens=900, temperature=0.7, repetition_penalty=1.08, do_sample=True)
     reply = tokenizer.decode(out[0][inputs["input_ids"].shape[-1]:], skip_special_tokens=True).strip()
     return {"model": "PuiFai-Cheer", "reply": reply}
 
@@ -138,13 +138,28 @@ async def tts_endpoint(payload: TtsPayload, authorization: str | None = Header(d
 def stt_endpoint(payload: SttPayload, authorization: str | None = Header(default=None)):
     verify_key(authorization)
     raw = base64.b64decode(payload.audioBase64)
-    suffix = ".wav" if "wav" in payload.mimeType else ".webm"
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
-        tmp.write(raw)
-        tmp.flush()
-        segments, _ = whisper.transcribe(tmp.name, language="th")
+    mime = (payload.mimeType or "").lower()
+    suffix = ".mp4" if "mp4" in mime or "m4a" in mime else ".wav" if "wav" in mime else ".ogg" if "ogg" in mime else ".webm"
+    fd_in, in_path = tempfile.mkstemp(suffix=suffix)
+    fd_wav, wav_path = tempfile.mkstemp(suffix=".wav")
+    os.close(fd_in)
+    os.close(fd_wav)
+    try:
+        with open(in_path, "wb") as f:
+            f.write(raw)
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", in_path, "-ar", "16000", "-ac", "1", wav_path],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        segments, _ = whisper.transcribe(wav_path, language="th", vad_filter=True)
         text = "".join(s.text for s in segments).strip()
-    return {"transcript": text}
+        return {"transcript": text}
+    except Exception as err:
+        raise HTTPException(status_code=500, detail=f"STT error: {err}")
+    finally:
+        for p in (in_path, wav_path):
+            if os.path.exists(p):
+                os.remove(p)
 ''')
 
 api_proc = subprocess.Popen(
@@ -279,6 +294,7 @@ if __name__ == "__main__":
     content: `import base64
 import io
 import os
+import subprocess
 import tempfile
 import edge_tts
 from gtts import gTTS
@@ -314,11 +330,7 @@ else:
     model = base_model
 model.eval()
 
-whisper = WhisperModel(
-    "small",
-    device="cuda" if torch.cuda.is_available() else "cpu",
-    compute_type="float16" if torch.cuda.is_available() else "int8",
-)
+whisper = WhisperModel("small", device="cpu", compute_type="int8")
 
 
 def verify_key(authorization: str | None):
@@ -384,6 +396,7 @@ def chat_endpoint(payload: ChatPayload, authorization: str | None = Header(defau
             **inputs,
             max_new_tokens=900,
             temperature=0.7,
+            repetition_penalty=1.08,
             do_sample=True,
         )
     generated = outputs[0][inputs["input_ids"].shape[-1]:]
@@ -420,13 +433,30 @@ async def tts_endpoint(payload: TtsPayload, authorization: str | None = Header(d
 def stt_endpoint(payload: SttPayload, authorization: str | None = Header(default=None)):
     verify_key(authorization)
     raw = base64.b64decode(payload.audioBase64)
-    suffix = ".wav" if "wav" in payload.mimeType else ".webm"
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
-        tmp.write(raw)
-        tmp.flush()
-        segments, _ = whisper.transcribe(tmp.name, language="th")
+    mime = (payload.mimeType or "").lower()
+    suffix = ".mp4" if "mp4" in mime or "m4a" in mime else ".wav" if "wav" in mime else ".ogg" if "ogg" in mime else ".webm"
+    fd_in, in_path = tempfile.mkstemp(suffix=suffix)
+    fd_wav, wav_path = tempfile.mkstemp(suffix=".wav")
+    os.close(fd_in)
+    os.close(fd_wav)
+    try:
+        with open(in_path, "wb") as f:
+            f.write(raw)
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", in_path, "-ar", "16000", "-ac", "1", wav_path],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        segments, _ = whisper.transcribe(wav_path, language="th", vad_filter=True)
         text = "".join(s.text for s in segments).strip()
-    return {"transcript": text}
+        return {"transcript": text}
+    except Exception as err:
+        raise HTTPException(status_code=500, detail=f"STT error: {err}")
+    finally:
+        for p in (in_path, wav_path):
+            if os.path.exists(p):
+                os.remove(p)
 `,
   },
   {
