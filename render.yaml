@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: puifai-cheer
+    runtime: node
+    region: singapore
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: PUIFAI_DATA_DIR
+        value: /tmp/puifai-data
+      - key: PUIFAI_SELF_HOSTED_URL
+        sync: false
+      - key: PUIFAI_SELF_HOSTED_API_KEY
+        sync: false
+      - key: PUIFAI_SELF_HOSTED_TTS_URL
+        sync: false
+      - key: PUIFAI_SELF_HOSTED_STT_URL
+        sync: false
+      - key: PUIFAI_API_KEY_HASHES
+        sync: false

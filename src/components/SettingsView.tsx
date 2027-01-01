@@ -18,6 +18,7 @@ import {
   isUserAdmin,
   listApiKeys,
   revokeApiKey,
+  syncKeyWithGateway,
   type ApiKeyRecord,
 } from "../lib/firestoreService";
 import type { AppPrefs, DailyUsage } from "../types";
@@ -88,8 +89,27 @@ export function SettingsView({
     setKeysLoading(true);
     setKeyError(null);
     listApiKeys(userId)
-      .then((items) => {
-        if (!cancelled) setKeys(items);
+      .then(async (items) => {
+        if (cancelled) return;
+        setKeys(items);
+        const activeWithHash = items.filter((k) => k.status === "active" && Boolean(k.keyHash));
+        if (activeWithHash.length > 0 && user) {
+          try {
+            const idToken = await user.getIdToken();
+            await Promise.all(
+              activeWithHash.map((k) =>
+                syncKeyWithGateway(idToken, {
+                  keyHash: k.keyHash!,
+                  keyPrefix: k.keyPrefix,
+                  label: k.label,
+                  status: "active",
+                })
+              )
+            );
+          } catch {
+            // Keep UI smooth if background sync skips.
+          }
+        }
       })
       .catch(() => {
         if (!cancelled) setKeyError("ไม่สามารถโหลดรายการคีย์ได้ในขณะนี้");
@@ -100,7 +120,7 @@ export function SettingsView({
     return () => {
       cancelled = true;
     };
-  }, [authReady, userId]);
+  }, [authReady, userId, user]);
 
   const handleCreateKey = async () => {
     if (!userId || creatingKey) return;

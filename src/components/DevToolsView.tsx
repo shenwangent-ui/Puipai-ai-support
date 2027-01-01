@@ -309,6 +309,26 @@ export function DevToolsView({
             เมื่อเทรนโมเดลและเปิดเซิร์ฟเวอร์ GPU (<span className="font-mono">serve_puifai_api.py</span>) เสร็จแล้ว เพียงตั้งค่าตัวแปรสภาพแวดล้อมด้านบน (ดูตัวอย่างใน <span className="font-mono">.env.example</span>) ระบบทั้งหมดจะสลับไปใช้เซิร์ฟเวอร์ของคุณทันทีโดยไม่ต้องแก้โค้ดค่ะ
           </p>
 
+          <div className="rounded-2xl border border-[#E2E8F0] bg-[#F8FAFC] p-4 sm:p-5 space-y-2.5">
+            <h2 className="text-sm font-medium text-[#1E293B]">
+              ขั้นตอนขึ้นระบบจริงบน Render (ขั้นตอนที่ 1–4)
+            </h2>
+            <ol className="text-xs text-[#475569] space-y-1.5 list-decimal pl-4 leading-relaxed">
+              <li>
+                เปิด Render Dashboard กด <span className="font-medium text-[#1E293B]">New + &gt; Blueprint</span> เลือก GitHub Repo นี้ (ไฟล์ <span className="font-mono">render.yaml</span> และ <span className="font-mono">.nvmrc</span> ตั้ง Node 22 และ <span className="font-mono">/api/health</span> ไว้ให้แล้ว) แล้วใส่ <span className="font-mono">GEMINI_API_KEY</span>
+              </li>
+              <li>
+                นำโดเมน <span className="font-mono">*.onrender.com</span> ที่ได้ไปเพิ่มใน Firebase Console &gt; Authentication &gt; Settings &gt; Authorized domains
+              </li>
+              <li>
+                ช่องเชื่อมระบบล็อกอินเดิมของพี่ยังรอรับอยู่ พร้อมสลับแทนปุ่ม Google ชั่วคราวเมื่อพี่ส่งรายละเอียด API/OAuth มา
+              </li>
+              <li>
+                เมื่อเปิดเซิร์ฟเวอร์ GPU จากแท็บเทรนโมเดลแล้ว ให้ใส่ค่า <span className="font-mono">PUIFAI_SELF_HOSTED_*</span> ใน Environment ของ Render เพื่อเปิดใช้งานไม่จำกัด 100%
+              </li>
+            </ol>
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs border-y border-[#E2E8F0] py-4">
             <div>
               <p className="text-[#64748B]">ดูรายการโมเดล</p>

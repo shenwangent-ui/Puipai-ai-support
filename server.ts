@@ -10,7 +10,9 @@ import { GoogleGenAI } from "@google/genai";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const DATA_DIR = path.resolve(__dirname, "data");
+const DATA_DIR = process.env.PUIFAI_DATA_DIR
+  ? path.resolve(process.env.PUIFAI_DATA_DIR)
+  : path.resolve(__dirname, "data");
 const TTS_CACHE_DIR = path.join(DATA_DIR, "tts_cache");
 const API_KEYS_FILE = path.join(DATA_DIR, "puifai_keys.json");
 const FIREBASE_CONFIG_FILE = path.resolve(__dirname, "firebase-applet-config.json");
@@ -751,7 +753,30 @@ async function evaluateResponseWithAiJudge(
 }
 
 const app = express();
+app.set("trust proxy", 1);
 app.use(express.json({ limit: "25mb" }));
+
+app.get("/api/health", (_req, res) => {
+  res.json({
+    ok: true,
+    service: MODEL_NAME,
+    uptimeSec: Math.floor(process.uptime()),
+    chatBackend: SELF_HOSTED_CHAT_URL ? "self_hosted" : "cloud_fallback",
+    ttsBackend: SELF_HOSTED_TTS_URL ? "self_hosted" : "cloud_fallback",
+    sttBackend: SELF_HOSTED_STT_URL ? "self_hosted" : "cloud_fallback",
+  });
+});
+
+app.use("/api/v1", (req, res, next) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  if (req.method === "OPTIONS") {
+    res.sendStatus(204);
+    return;
+  }
+  next();
+});
 
 app.post("/api/chat", async (req, res) => {
   try {
