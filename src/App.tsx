@@ -574,7 +574,7 @@ export default function App() {
       } catch (err) {
         const code = (err as { code?: string })?.code;
         if (
-          code === "tts_quota_exceeded" &&
+          (code === "tts_quota_exceeded" || code === "tts_unavailable" || code === "tts_error") &&
           typeof window !== "undefined" &&
           "speechSynthesis" in window &&
           speakLocalText(text, messageId, true)

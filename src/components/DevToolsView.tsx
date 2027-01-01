@@ -16,7 +16,7 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
-import { TRAINING_FILES } from "../data/trainingFiles";
+import { COLAB_ONE_CELL_SCRIPT, TRAINING_FILES } from "../data/trainingFiles";
 import {
   buildTrainingJsonl,
   deleteTrainingSample,
@@ -70,6 +70,7 @@ export function DevToolsView({
   const [testResult, setTestResult] = useState<string | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
   const [copiedCurl, setCopiedCurl] = useState(false);
+  const [copiedColab, setCopiedColab] = useState(false);
 
   const [gatewayStatus, setGatewayStatus] = useState<{
     chatBackend: string;
@@ -440,6 +441,32 @@ export function DevToolsView({
                 </button>
               </div>
             )}
+          </div>
+
+          {/* Ready-to-Run Google Colab T4 Zero-Gemini Launcher */}
+          <div className="pt-4 border-t border-[#E2E8F0] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-medium text-[#1E293B]">
+                  รันบน Google Colab GPU ฟรี (ตัด Gemini ออก 100%)
+                </h2>
+                <p className="text-xs text-[#64748B]">
+                  เปิด Google Colab เลือก <span className="font-mono">Runtime &gt; T4 GPU</span> วางโค้ดนี้ในช่องเดียว แล้วเอาลิงก์ที่ได้ไปใส่ใน Render &gt; Environment ได้ทันที
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard.writeText(COLAB_ONE_CELL_SCRIPT).catch(() => undefined);
+                  setCopiedColab(true);
+                  window.setTimeout(() => setCopiedColab(false), 2000);
+                }}
+                className="min-h-[36px] px-3.5 rounded-lg bg-[#E15B64] hover:bg-[#CC4851] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                {copiedColab ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copiedColab ? "คัดลอกโค้ด Colab แล้ว" : "คัดลอกโค้ด Colab"}</span>
+              </button>
+            </div>
           </div>
 
           {/* Downloadable Training Scripts Bundle */}

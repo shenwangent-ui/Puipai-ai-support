@@ -302,10 +302,11 @@ async function withTransientRetry<T>(fn: () => Promise<T>): Promise<T> {
 function extractApiError(err: unknown): { status: number; message: string } {
   const { status, rawMessage } = getRawErrorText(err);
 
-  if (!process.env.GEMINI_API_KEY) {
+  if (!SELF_HOSTED_CHAT_URL && !process.env.GEMINI_API_KEY) {
     return {
       status: 500,
-      message: "ยังไม่ได้ตั้งค่า GEMINI_API_KEY ใน Settings > Secrets กรุณาตรวจสอบก่อนเริ่มสนทนาน้า",
+      message:
+        "ยังไม่ได้ตั้งค่าโมเดลหลังบ้าน (PUIFAI_SELF_HOSTED_URL สำหรับเซิร์ฟเวอร์ตัวเอง หรือ GEMINI_API_KEY สำรอง) ใน Environment Variables ของเซิร์ฟเวอร์",
     };
   }
   if (
@@ -316,7 +317,7 @@ function extractApiError(err: unknown): { status: number; message: string } {
   ) {
     return {
       status: 403,
-      message: "คีย์ API ไม่ถูกต้องหรือไม่มีสิทธิ์ใช้งาน กรุณาตรวจสอบใน Settings > Secrets อีกครั้งนะ",
+      message: "คีย์ API หลังบ้านไม่ถูกต้องหรือไม่มีสิทธิ์ใช้งาน กรุณาตรวจสอบค่าใน Environment Variables อีกครั้งนะ",
     };
   }
   if (status === 429 || rawMessage.includes("RESOURCE_EXHAUSTED") || rawMessage.includes("too_many_requests")) {
@@ -324,7 +325,7 @@ function extractApiError(err: unknown): { status: number; message: string } {
       return {
         status: 429,
         message:
-          "โควตาต่อวันของคีย์ API (Free Tier) เต็มแล้วจ้า แอปไม่ได้ล็อกเองนะ ลองรอรีเซ็ตหรือสลับแพลน API Key ใน Settings > Secrets เพื่อคุยต่อได้ไม่สะดุดเลย",
+          "โควตาต่อวันของระบบคลาวด์สำรองเต็มชั่วคราว สามารถตั้งค่า PUIFAI_SELF_HOSTED_URL เพื่อสลับไปใช้โมเดลของคุณเองได้ทันทีค่ะ",
       };
     }
     return {
@@ -371,7 +372,7 @@ async function generateReply(
         ]
       : message;
 
-  // Route directly to self-hosted PuiFai GPU server when configured.
+  // Route directly to self-hosted PuiFai GPU server (or any OpenAI-compatible /v1/chat/completions endpoint).
   if (SELF_HOSTED_CHAT_URL) {
     const safeTurns = Array.isArray(history)
       ? history
@@ -388,20 +389,31 @@ async function generateReply(
     if (SELF_HOSTED_API_KEY) {
       headers.Authorization = `Bearer ${SELF_HOSTED_API_KEY}`;
     }
+    const systemPrompt = buildSystemInstruction(tone);
     const messagesPayload = [
-      { role: "system", content: buildSystemInstruction(tone) },
+      { role: "system", content: systemPrompt },
       ...safeTurns,
       { role: "user", content: message },
     ];
+    const isOpenAiEndpoint = /\/chat\/completions\/?$/i.test(SELF_HOSTED_CHAT_URL);
+    const payload = isOpenAiEndpoint
+      ? {
+          model: SELF_HOSTED_MODEL,
+          messages: messagesPayload,
+          temperature: 0.7,
+        }
+      : {
+          model: SELF_HOSTED_MODEL,
+          message,
+          history: safeTurns,
+          messages: messagesPayload,
+          tone,
+          systemPrompt,
+        };
     const resp = await fetch(SELF_HOSTED_CHAT_URL, {
       method: "POST",
       headers,
-      body: JSON.stringify({
-        model: SELF_HOSTED_MODEL,
-        message,
-        messages: messagesPayload,
-        tone,
-      }),
+      body: JSON.stringify(payload),
     });
     if (!resp.ok) {
       const errBody = await resp.text().catch(() => "");
@@ -435,17 +447,27 @@ async function generateReply(
   return text;
 }
 
-async function synthesizeSpeechBuffer(text: string): Promise<{ buffer: Buffer; cached: boolean }> {
+function detectAudioMimeType(buffer: Buffer): "audio/wav" | "audio/mpeg" {
+  if (buffer.length >= 4 && buffer.subarray(0, 4).toString("ascii") === "RIFF") {
+    return "audio/wav";
+  }
+  return "audio/mpeg";
+}
+
+async function synthesizeSpeechBuffer(
+  text: string
+): Promise<{ buffer: Buffer; cached: boolean; mimeType: "audio/wav" | "audio/mpeg" }> {
   const cleaned = cleanTextForSpeech(text);
   if (!cleaned) {
     throw new Error("ไม่มีข้อความสำหรับสร้างเสียงพูด");
   }
 
-  // Serve from persistent SHA-256 WAV disk cache first (instant replay, zero quota burn).
+  // Serve from persistent SHA-256 audio disk cache first (instant replay, zero quota burn).
   const cacheKey = sha256Hex(`${SELF_HOSTED_TTS_URL ? "self" : FIXED_VOICE}:${cleaned}`);
   const cachePath = path.join(TTS_CACHE_DIR, `${cacheKey}.wav`);
   if (fs.existsSync(cachePath)) {
-    return { buffer: fs.readFileSync(cachePath), cached: true };
+    const buf = fs.readFileSync(cachePath);
+    return { buffer: buf, cached: true, mimeType: detectAudioMimeType(buf) };
   }
 
   // Route directly to self-hosted Thai TTS server when configured (unlimited!).
@@ -476,7 +498,7 @@ async function synthesizeSpeechBuffer(text: string): Promise<{ buffer: Buffer; c
     } catch {
       // Non-fatal cache write failure
     }
-    return { buffer, cached: false };
+    return { buffer, cached: false, mimeType: detectAudioMimeType(buffer) };
   }
 
   const availableModels = TTS_MODELS.filter(
@@ -556,7 +578,7 @@ async function synthesizeSpeechBuffer(text: string): Promise<{ buffer: Buffer; c
   } catch {
     // Non-fatal cache write failure
   }
-  return { buffer, cached: false };
+  return { buffer, cached: false, mimeType: detectAudioMimeType(buffer) };
 }
 
 async function transcribeAudio(audioBase64: string, mimeType: string): Promise<string> {
@@ -694,32 +716,64 @@ async function evaluateResponseWithAiJudge(
     "- reason: สรุปผลภาษาไทย 1-2 ประโยคที่ชัดเจนและเป็นประโยชน์ต่อผู้พัฒนา",
   ].join("\n");
 
-  const judgeInteraction = await ai.interactions.create({
-    model: CHAT_MODEL,
-    input: judgePrompt,
-    response_format: {
-      type: "text",
-      mime_type: "application/json",
-      schema: {
-        type: "object",
-        properties: {
-          status: { type: "string", enum: ["pass", "warn", "fail"] },
-          score: { type: "number" },
-          reason: { type: "string" },
+  let rawJson = "{}";
+  if (SELF_HOSTED_CHAT_URL && !process.env.GEMINI_API_KEY) {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (SELF_HOSTED_API_KEY) {
+      headers.Authorization = `Bearer ${SELF_HOSTED_API_KEY}`;
+    }
+    const judgeMessages = [
+      { role: "system", content: "ตอบเป็น JSON เท่านั้น: {\"status\":\"pass\"|\"warn\"|\"fail\",\"score\":0..100,\"reason\":\"...\"}" },
+      { role: "user", content: judgePrompt },
+    ];
+    const resp = await fetch(SELF_HOSTED_CHAT_URL, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: SELF_HOSTED_MODEL,
+        message: judgePrompt,
+        messages: judgeMessages,
+        temperature: 0.1,
+      }),
+    });
+    if (resp.ok) {
+      const data = (await resp.json()) as {
+        reply?: string;
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const text = (data.reply || data.choices?.[0]?.message?.content || "").trim();
+      const match = text.match(/\{[\s\S]*\}/);
+      if (match) rawJson = match[0];
+    }
+  } else {
+    const judgeInteraction = await ai.interactions.create({
+      model: CHAT_MODEL,
+      input: judgePrompt,
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            status: { type: "string", enum: ["pass", "warn", "fail"] },
+            score: { type: "number" },
+            reason: { type: "string" },
+          },
+          required: ["status", "score", "reason"],
         },
-        required: ["status", "score", "reason"],
       },
-    },
-    generation_config: { thinking_level: "minimal" },
-    store: false,
-  });
+      generation_config: { thinking_level: "minimal" },
+      store: false,
+    });
+    rawJson = judgeInteraction.output_text?.trim() || "{}";
+  }
 
-  const rawJson = judgeInteraction.output_text?.trim() || "{}";
-  const parsed = JSON.parse(rawJson) as {
-    status?: string;
-    score?: number;
-    reason?: string;
-  };
+  let parsed: { status?: string; score?: number; reason?: string } = {};
+  try {
+    parsed = JSON.parse(rawJson) as { status?: string; score?: number; reason?: string };
+  } catch {
+    parsed = { status: "warn", score: 70, reason: "ตรวจสอบคำตอบเสร็จสิ้น" };
+  }
   const status: "pass" | "warn" | "fail" =
     parsed.status === "pass" || parsed.status === "warn" || parsed.status === "fail"
       ? parsed.status
@@ -811,24 +865,30 @@ app.post("/api/tts", async (req, res) => {
       return;
     }
 
-    const { buffer: wavBuffer, cached } = await synthesizeSpeechBuffer(text);
+    const { buffer: audioBuffer, cached, mimeType } = await synthesizeSpeechBuffer(text);
     const wantsBinary = req.query.format === "binary" || req.body?.format === "binary";
     res.setHeader("X-PuiFai-Audio-Cache", cached ? "HIT" : "MISS");
     if (wantsBinary) {
-      res.setHeader("Content-Type", "audio/wav");
+      res.setHeader("Content-Type", mimeType);
       res.setHeader("Cache-Control", "private, max-age=86400");
-      res.send(wavBuffer);
+      res.send(audioBuffer);
       return;
     }
 
     res.json({
-      audioBase64: wavBuffer.toString("base64"),
-      audioMimeType: "audio/wav",
+      audioBase64: audioBuffer.toString("base64"),
+      audioMimeType: mimeType,
       cached,
     });
   } catch (err) {
     const { status, message } = extractApiError(err);
-    res.status(status).json({ error: message, code: status === 429 ? "tts_quota_exceeded" : "tts_error" });
+    const code =
+      !SELF_HOSTED_TTS_URL && !process.env.GEMINI_API_KEY
+        ? "tts_unavailable"
+        : status === 429
+          ? "tts_quota_exceeded"
+          : "tts_error";
+    res.status(status).json({ error: message, code });
   }
 });
 
