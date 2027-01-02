@@ -466,20 +466,14 @@ export default function App() {
   }, [prefs]);
 
   const handleSignIn = useCallback(async () => {
-    setAuthBusy(true);
-    setAuthError(null);
-    try {
-      await signInWithGoogle();
-    } catch (err) {
-      const code = (err as { code?: string })?.code || "";
-      if (code === "auth/popup-closed-by-user") {
-        setAuthError(null);
-      } else {
-        setAuthError("เข้าสู่ระบบไม่สำเร็จ กรุณาลองกดใหม่อีกครั้งค่ะ");
-      }
-    } finally {
-      setAuthBusy(false);
-    }
+    const state = crypto.randomUUID();
+    const url = new URL('https://omniauth-connect.ai.studio/authorize');
+    url.searchParams.set('client_id', 'vid_3105fa49cc4c11f9');
+    url.searchParams.set('redirect_uri', 'https://omniauth-connect.ai.studio/simulator/callback');
+    url.searchParams.set('response_type', 'code');
+    url.searchParams.set('scope', 'openid profile email phone');
+    url.searchParams.set('state', state);
+    window.location.href = url.toString();
   }, []);
 
   const handleSignOut = useCallback(async () => {

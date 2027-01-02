@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ปุยฝ้าย AI - เพื่อนซี้ดิจิทัลของคุณ (Python Standalone 100%)</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Prompt:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        body { font-family: 'Prompt', sans-serif; }
+    </style>
+</head>
+<body class="bg-gradient-to-br from-pink-50 via-purple-50 to-indigo-100 min-h-screen flex flex-col items-center justify-center p-4">
+    <div class="w-full max-w-2xl bg-white/90 backdrop-blur-md rounded-2xl shadow-2xl overflow-hidden flex flex-col h-[90vh] border border-pink-100">
+        <!-- Header -->
+        <div class="bg-gradient-to-r from-pink-500 to-purple-600 p-4 text-white flex items-center justify-between shadow-md">
+            <div class="flex items-center space-x-3">
+                <div class="w-12 h-12 rounded-full bg-white/20 flex items-center justify-center text-2xl font-bold border-2 border-white/40">
+                    🌸
+                </div>
+                <div>
+                    <h1 class="text-lg font-bold">ปุยฝ้าย AI</h1>
+                    <p class="text-xs text-pink-100 flex items-center">
+                        <span class="w-2 h-2 rounded-full bg-green-400 inline-block mr-1.5 animate-pulse"></span>
+                        Python 3 Local Standalone 100% (Language Locked)
+                    </p>
+                </div>
+            </div>
+            <!-- Mode Selector -->
+            <div class="flex items-center space-x-2">
+                <select id="tone-select" class="bg-white/20 text-white text-xs px-2.5 py-1.5 rounded-lg border border-white/30 focus:outline-none">
+                    <option value="cheerful" class="text-gray-800">✨ โหมดสดใส</option>
+                    <option value="coding" class="text-gray-800">💻 โหมดสายโค้ด</option>
+                    <option value="warm" class="text-gray-800">💖 โหมดอบอุ่น</option>
+                </select>
+            </div>
+        </div>
+
+        <!-- Subheader Controls -->
+        <div class="bg-pink-50 px-4 py-2 border-b border-pink-100 flex items-center justify-between text-xs text-pink-700">
+            <label class="flex items-center space-x-1.5 cursor-pointer">
+                <input type="checkbox" id="search-toggle" class="rounded text-pink-500 focus:ring-pink-400">
+                <span>เปิดค้นหาเว็บสด (DuckDuckGo)</span>
+            </label>
+            <span class="text-gray-400">ภาษาไทย 100% ไม่มีหลุดลาว</span>
+        </div>
+
+        <!-- Chat Messages Area -->
+        <div id="chat-container" class="flex-1 p-4 overflow-y-auto space-y-4 bg-gray-50/50">
+            <div class="flex items-start space-x-2">
+                <div class="w-8 h-8 rounded-full bg-pink-500 text-white flex items-center justify-center text-sm font-bold flex-shrink-0">🌸</div>
+                <div class="bg-white p-3.5 rounded-2xl rounded-tl-none shadow-sm border border-gray-100 max-w-[80%] text-gray-800 text-sm">
+                    สวัสดีค่ะ! ปุยฝ้าย AI พร้อมคุยและช่วยเหลือคุณแล้วค่ะ มีอะไรให้ปุยฝ้ายรับใช้ในเครื่องของคุณวันนี้คะ? ✨
+                </div>
+            </div>
+        </div>
+
+        <!-- Typing Indicator -->
+        <div id="typing-indicator" class="hidden px-6 py-2 text-xs text-gray-400 italic bg-gray-50">
+            ปุยฝ้ายกำลังคิดคำตอบและสังเคราะห์เสียง...
+        </div>
+
+        <!-- Input Area -->
+        <div class="p-4 bg-white border-t border-gray-100 flex items-center space-x-2">
+            <button id="mic-btn" onclick="toggleRecording()" 
+                class="bg-gray-100 hover:bg-gray-200 text-gray-600 p-3 rounded-xl transition text-sm flex items-center justify-center" title="กดเพื่อพูดด้วยเสียง">
+                🎙️
+            </button>
+            <input id="user-input" type="text" placeholder="พิมพ์ข้อความคุยกับปุยฝ้าย..." 
+                class="flex-1 px-4 py-3 rounded-xl border border-gray-200 focus:outline-none focus:ring-2 focus:ring-pink-400 text-sm">
+            <button id="send-btn" onclick="sendMessage()" 
+                class="bg-pink-500 hover:bg-pink-600 text-white px-6 py-3 rounded-xl font-medium text-sm transition shadow-md flex items-center space-x-1">
+                <span>ส่ง</span>
+            </button>
+        </div>
+    </div>
+
+    <audio id="audio-player" class="hidden"></audio>
+
+    <script>
+        const chatContainer = document.getElementById('chat-container');
+        const userInput = document.getElementById('user-input');
+        const typingIndicator = document.getElementById('typing-indicator');
+        const audioPlayer = document.getElementById('audio-player');
+        const toneSelect = document.getElementById('tone-select');
+        const searchToggle = document.getElementById('search-toggle');
+        const micBtn = document.getElementById('mic-btn');
+
+        let isRecording = false;
+        let mediaRecorder = null;
+        let audioChunks = [];
+
+        userInput.addEventListener('keypress', (e) => {
+            if (e.key === 'Enter') sendMessage();
+        });
+
+        async function sendMessage(overrideText = null) {
+            const text = overrideText || userInput.value.trim();
+            if (!text) return;
+
+            if (!overrideText) userInput.value = '';
+            appendMessage('user', text);
+
+            typingIndicator.classList.remove('hidden');
+            chatContainer.scrollTop = chatContainer.scrollHeight;
+
+            const tone = toneSelect.value;
+            const useSearch = searchToggle.checked;
+
+            try {
+                const res = await fetch('/api/chat', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ message: text, tone, use_search: useSearch, speak: true })
+                });
+
+                const data = await res.json();
+                typingIndicator.classList.add('hidden');
+
+                if (data.reply) {
+                    appendMessage('assistant', data.reply);
+
+                    if (data.audio_url) {
+                        audioPlayer.src = data.audio_url;
+                        audioPlayer.play().catch(err => console.log("Audio autoplay blocked:", err));
+                    }
+                }
+            } catch (err) {
+                typingIndicator.classList.add('hidden');
+                appendMessage('assistant', 'ขออภัยค่ะ เกิดข้อผิดพลาดในการเชื่อมต่อเซิร์ฟเวอร์ Python');
+            }
+        }
+
+        async function toggleRecording() {
+            if (!isRecording) {
+                try {
+                    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    mediaRecorder = new MediaRecorder(stream);
+                    audioChunks = [];
+
+                    mediaRecorder.ondataavailable = e => audioChunks.push(e.data);
+                    mediaRecorder.onstop = async () => {
+                        const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
+                        const formData = new FormData();
+                        formData.append('file', audioBlob, 'voice_input.webm');
+
+                        typingIndicator.textContent = 'กำลังถอดเสียงพูด (STT)...';
+                        typingIndicator.classList.remove('hidden');
+
+                        try {
+                            const res = await fetch('/api/stt', { method: 'POST', body: formData });
+                            const data = await res.json();
+                            typingIndicator.classList.add('hidden');
+                            typingIndicator.textContent = 'ปุยฝ้ายกำลังคิดคำตอบและสังเคราะห์เสียง...';
+
+                            if (data.transcript) {
+                                sendMessage(data.transcript);
+                            } else {
+                                alert('ไม่สามารถถอดเสียงพูดได้');
+                            }
+                        } catch {
+                            typingIndicator.classList.add('hidden');
+                            alert('เกิดข้อผิดพลาดในการส่งไฟล์เสียง');
+                        }
+                    };
+
+                    mediaRecorder.start();
+                    isRecording = true;
+                    micBtn.classList.add('bg-red-500', 'text-white');
+                    micBtn.classList.remove('bg-gray-100', 'text-gray-600');
+                } catch {
+                    alert('ไม่สามารถเข้าถึงไมโครโฟนได้');
+                }
+            } else {
+                mediaRecorder.stop();
+                isRecording = false;
+                micBtn.classList.remove('bg-red-500', 'text-white');
+                micBtn.classList.add('bg-gray-100', 'text-gray-600');
+            }
+        }
+
+        function appendMessage(role, text) {
+            const isUser = role === 'user';
+            const div = document.createElement('div');
+            div.className = `flex items-start space-x-2 ${isUser ? 'justify-end' : ''}`;
+
+            if (!isUser) {
+                div.innerHTML = `
+                    <div class="w-8 h-8 rounded-full bg-pink-500 text-white flex items-center justify-center text-sm font-bold flex-shrink-0">🌸</div>
+                    <div class="bg-white p-3.5 rounded-2xl rounded-tl-none shadow-sm border border-gray-100 max-w-[80%] text-gray-800 text-sm whitespace-pre-wrap">${escapeHtml(text)}</div>
+                `;
+            } else {
+                div.innerHTML = `
+                    <div class="bg-pink-500 text-white p-3.5 rounded-2xl rounded-tr-none shadow-sm max-w-[80%] text-sm whitespace-pre-wrap">${escapeHtml(text)}</div>
+                    <div class="w-8 h-8 rounded-full bg-gray-300 text-white flex items-center justify-center text-sm font-bold flex-shrink-0">👤</div>
+                `;
+            }
+
+            chatContainer.appendChild(div);
+            chatContainer.scrollTop = chatContainer.scrollHeight;
+        }
+
+        function escapeHtml(text) {
+            return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        }
+    </script>
+</body>
+</html>

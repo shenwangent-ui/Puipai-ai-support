@@ -2,7 +2,7 @@
 # ติดตั้งครั้งเดียว (ใช้คอมพิวเตอร์หรือ Google Cloud Shell ฟรี):
 #   pip install modal && modal setup
 #   modal volume create puifai-f5-cache
-#   modal volume put puifai-f5-cache puifai_ref.wav /puifai_ref.wav
+#   modal volume put puifai-f5-cache puifai_0.1.wav /puifai_0.1.wav
 #   modal secret create puifai-secret PUIFAI_SELF_HOSTED_API_KEY=pf_live_COLAB_SECRET_KEY
 #   modal deploy modal_f5_tts.py
 #
@@ -19,8 +19,8 @@ import modal
 
 REF_TEXT = "สวัสดีจ้า ปุยฝ้ายดีใจมากเลยที่ได้คุยกับเธอนะ วันนี้มีอะไรให้ช่วยบอกได้เลยค่ะ"
 CACHE_DIR = "/cache"
-REF_SRC = f"{CACHE_DIR}/puifai_ref.wav"
-REF_24K = "/tmp/puifai_ref_24k.wav"
+REF_SRC = f"{CACHE_DIR}/puifai_0.1.wav"
+REF_24K = "/tmp/puifai_0.1_24k.wav"
 
 app = modal.App("puifai-f5-tts")
 volume = modal.Volume.from_name("puifai-f5-cache", create_if_missing=True)
@@ -109,8 +109,8 @@ class PuiFaiVoiceApi:
         volume.reload()
         if not os.path.exists(REF_SRC):
             raise RuntimeError(
-                "ไม่พบ /cache/puifai_ref.wav — กรุณาอัปโหลดก่อนด้วยคำสั่ง: "
-                "modal volume put puifai-f5-cache puifai_ref.wav /puifai_ref.wav"
+                "ไม่พบ /cache/puifai_0.1.wav — กรุณาอัปโหลดก่อนด้วยคำสั่ง: "
+                "modal volume put puifai-f5-cache puifai_0.1.wav /puifai_0.1.wav"
             )
         subprocess.run(
             [

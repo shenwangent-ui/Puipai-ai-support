@@ -233,7 +233,7 @@ export function SettingsView({
                 ) : (
                   <LogIn className="w-4 h-4" />
                 )}
-                <span>เข้าสู่ระบบด้วย Google</span>
+                <span>เข้าสู่ระบบด้วย VeloID</span>
               </button>
             )
           )}

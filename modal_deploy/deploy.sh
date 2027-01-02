@@ -15,9 +15,9 @@ else
   echo "=== 2/5 ล็อกอิน Modal.com อยู่แล้ว ==="
 fi
 
-echo "=== 3/5 สร้างพื้นที่เก็บไฟล์เสียงและอัปโหลด puifai_ref.wav ==="
+echo "=== 3/5 สร้างพื้นที่เก็บไฟล์เสียงและอัปโหลด puifai_0.1.wav ==="
 python3 -m modal volume create puifai-f5-cache >/dev/null 2>&1 || true
-python3 -m modal volume put --force puifai-f5-cache "${SCRIPT_DIR}/puifai_ref.wav" /puifai_ref.wav
+python3 -m modal volume put --force puifai-f5-cache "${SCRIPT_DIR}/puifai_0.1.wav" /puifai_0.1.wav
 
 echo "=== 4/5 ตั้งค่าคีย์ความปลอดภัย ==="
 python3 -m modal secret create --force puifai-secret "PUIFAI_SELF_HOSTED_API_KEY=${API_KEY}"
